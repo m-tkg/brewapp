@@ -15,6 +15,7 @@ struct MainWindow: View {
     @State private var uninstallTarget: InstalledPackage?
     @State private var historyOperation: UpgradeHistoryEntry.Operation?
     @State private var searchDebounceTask: Task<Void, Never>?
+    @State private var confirmCleanup = false
 
     var body: some View {
         NavigationSplitView {
@@ -30,7 +31,7 @@ struct MainWindow: View {
                 else if model.selection == "History" { historyView }
                 else if model.selection == "Installed" { installedView }
                 else if model.selection == "Search" { searchView }
-                else { ContentUnavailableView("Coming in a later milestone", systemImage: "hourglass") }
+                else { settingsView }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding()
@@ -42,7 +43,53 @@ struct MainWindow: View {
             Button("Uninstall", role: .destructive) { if let target = uninstallTarget { model.uninstall(target.reference) }; uninstallTarget = nil }
             Button("Cancel", role: .cancel) { uninstallTarget = nil }
         } message: { Text(uninstallMessage) }
+        .confirmationDialog("Clean Up Homebrew?", isPresented: $confirmCleanup, titleVisibility: .visible) {
+            Button("Clean Up", role: .destructive) { model.cleanUp() }
+        } message: { Text("Remove cached downloads and old versions. Estimated space: \(model.cleanupPreview?.formattedSize ?? "unknown").") }
         .onChange(of: model.selection, initial: true) { _, value in if value == "Installed" || value == "Search" { model.loadInstalled() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.refreshLoginItemStatus() }
+    }
+
+    private var settingsView: some View {
+        Form {
+            Section("General") {
+                Picker("Check for updates", selection: Binding(get: { model.checkInterval }, set: { model.setCheckInterval($0) })) {
+                    Text("30 minutes").tag(TimeInterval(1_800)); Text("1 hour").tag(TimeInterval(3_600))
+                    Text("3 hours").tag(TimeInterval(10_800)); Text("6 hours").tag(TimeInterval(21_600))
+                    Text("12 hours").tag(TimeInterval(43_200)); Text("24 hours").tag(TimeInterval(86_400))
+                }
+                LabeledContent("Last checked", value: model.lastChecked?.formatted(date: .abbreviated, time: .shortened) ?? "Never")
+                Button("Check Now") { model.refresh() }
+            }
+            Section("History") {
+                Picker("Keep history", selection: Binding(get: { model.historyRetentionDays }, set: { model.setHistoryRetentionDays($0) })) {
+                    ForEach([7, 30, 90, 180, 365], id: \.self) { Text("\($0) days").tag($0) }
+                }
+            }
+            Section("Login") {
+                Toggle("Launch at login", isOn: Binding(get: { model.loginItemStatus == .enabled }, set: { model.setLaunchAtLogin($0) }))
+                if model.loginItemStatus == .requiresApproval {
+                    Text("Please allow Brewer in System Settings.").foregroundStyle(.secondary)
+                    Button("Open Login Items Settings") { model.openLoginItemSettings() }
+                }
+                if let loginItemError = model.loginItemError { Text(loginItemError).foregroundStyle(.red) }
+            }
+            Section("Maintenance") {
+                HStack {
+                    Button(model.cleanupChecking ? "Checking…" : "Check") { model.checkCleanup() }.disabled(model.cleanupChecking)
+                    Button("Clean Up…") { confirmCleanup = true }
+                        .disabled(model.cleanupPreview?.itemCount == 0 || model.busyPackageIDs.contains("formula:Homebrew"))
+                }
+                if let preview = model.cleanupPreview {
+                    if preview.itemCount == 0 { Text("Nothing to clean up").foregroundStyle(.secondary) }
+                    else { Text("\(preview.itemCount) items · \(preview.formattedSize ?? "size unavailable")") }
+                }
+                if let failure = model.failures["formula:Homebrew"] { PackageOperationFailureView(failure: failure.failure).id(failure.historyEntryID) }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(maxWidth: 620, alignment: .leading)
+        .onAppear { model.refreshLoginItemStatus() }
     }
 
     private var uninstallTitle: String { "Uninstall \(uninstallTarget?.reference.name ?? "package")?" }
@@ -150,7 +197,7 @@ struct MainWindow: View {
                     TextField("Filter packages", text: $historySearch).textFieldStyle(.roundedBorder)
                     Picker("Operation", selection: $historyOperation) {
                         Text("All operations").tag(Optional<UpgradeHistoryEntry.Operation>.none)
-                        ForEach([UpgradeHistoryEntry.Operation.upgrade, .install, .uninstall, .pin, .unpin], id: \.rawValue) { operation in Text(operation.rawValue.capitalized).tag(Optional(operation)) }
+                        ForEach([UpgradeHistoryEntry.Operation.upgrade, .install, .uninstall, .pin, .unpin, .cleanup], id: \.rawValue) { operation in Text(operation.rawValue.capitalized).tag(Optional(operation)) }
                     }.frame(width: 150)
                     Button("Delete All", role: .destructive) { confirmDeleteAll = true }
                         .disabled(model.history.isEmpty)

@@ -1,9 +1,277 @@
 import Foundation
 import Darwin
 import Testing
+import ServiceManagement
 @testable import Brewer
 
 private final class TestBundleToken {}
+
+@MainActor private final class MockLoginItems: LoginItemManaging {
+    var status: SMAppService.Status = .notRegistered
+    var registerError: Error?
+    private(set) var registers = 0
+    private(set) var unregisters = 0
+    private(set) var openedSettings = 0
+    func register() throws { registers += 1; if let registerError { throw registerError }; status = .enabled }
+    func unregister() throws { unregisters += 1; status = .notRegistered }
+    func openSettings() { openedSettings += 1 }
+}
+
+private actor DeterministicSleeper {
+    private var intervals: [TimeInterval] = []
+    private var waiters: [CheckedContinuation<Void, Error>] = []
+    private var requestWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    func sleep(_ interval: TimeInterval) async throws {
+        intervals.append(interval)
+        let ready = requestWaiters.filter { intervals.count >= $0.0 }
+        requestWaiters.removeAll { intervals.count >= $0.0 }
+        ready.forEach { $0.1.resume() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { waiters.append($0) }
+        } onCancel: {
+            Task { await self.cancelOne() }
+        }
+    }
+
+    func waitForRequests(_ count: Int) async {
+        if intervals.count >= count { return }
+        await withCheckedContinuation { requestWaiters.append((count, $0)) }
+    }
+    func values() -> [TimeInterval] { intervals }
+    func releaseOne() { guard !waiters.isEmpty else { return }; waiters.removeFirst().resume() }
+    private func cancelOne() { guard !waiters.isEmpty else { return }; waiters.removeFirst().resume(throwing: CancellationError()) }
+}
+
+private final class MutableTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var date: Date
+    init(_ date: Date) { self.date = date }
+    func now() -> Date { lock.lock(); defer { lock.unlock() }; return date }
+    func advance(_ interval: TimeInterval) { lock.lock(); date.addTimeInterval(interval); lock.unlock() }
+}
+
+private struct TestFailure: Error { }
+
+@Test func cleanupPreviewParsesCountAndDiskUnits() {
+    let preview = CleanupPreview.parse("old-version\ncache-file\n==> This operation would free approximately 4.3GB of disk space.\n")
+    #expect(preview.itemCount == 2)
+    #expect(preview.bytesToFree == 4_617_089_843)
+    #expect(preview.formattedSize == "4.3 GB")
+    #expect(CleanupPreview.parse("==> Nothing to clean up.\n").itemCount == 0)
+    #expect(CleanupPreview.parse("file\n==> This operation would free approximately 12MB of disk space.\n").bytesToFree == 12_582_912)
+    #expect(CleanupPreview.parse("file\n==> This operation would free approximately 2KB of disk space.\n").bytesToFree == 2_048)
+    #expect(CleanupPreview.parse("Warning: Skipping unavailable cache\nError: diagnostics only\n\n").itemCount == 0)
+    #expect(CleanupPreview.parse("Would remove one\nWarning: skipping another\n").itemCount == 1)
+}
+
+@Test @MainActor func cleanupCheckIsReadOnlyAndDoesNotWriteActivityLog() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let defaults = MemoryPreferences()
+    let client = MockBrewClient()
+    await client.setCleanupPreview(CleanupPreview(itemCount: 3, bytesToFree: nil))
+    let model = BrewerModel(client: client, historyStore: temporary.store, preferences: defaults)
+    model.checkCleanup()
+    await model.waitForReadTasks()
+    #expect(model.cleanupPreview?.itemCount == 3)
+    #expect(model.cleanupPreview?.bytesToFree == nil)
+    #expect(model.running == nil && model.waiting.isEmpty)
+    #expect(model.history.isEmpty)
+    #expect(model.log.isEmpty)
+    #expect(await client.cleanupPreviewCallCount == 1)
+    #expect(await client.recordedCalls().isEmpty)
+}
+
+@Test @MainActor func checkIntervalResetsPollingWithoutAnImmediateRefresh() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let defaults = MemoryPreferences()
+    let sleeper = DeterministicSleeper()
+    let client = MockBrewClient()
+    let model = BrewerModel(client: client, historyStore: temporary.store, preferences: defaults,
+                            sleeper: { try await sleeper.sleep($0) })
+    model.start()
+    await client.waitForCallCount(2)
+    await model.waitUntilIdle()
+    await sleeper.waitForRequests(1)
+    model.setCheckInterval(60)
+    await sleeper.waitForRequests(2)
+    #expect(await sleeper.values() == [3_600, 60])
+    #expect(await client.recordedCalls().count == 2)
+    await sleeper.releaseOne()
+    await client.waitForCallCount(4)
+    await model.waitUntilIdle()
+    #expect(await client.recordedCalls().dropFirst(2).map(\.command) == ["brew update", "brew outdated --json=v2"])
+    model.stop()
+}
+
+@Test @MainActor func changingHistoryRetentionPrunesMemoryAndDiskImmediately() async throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let now = Date()
+    func entry(_ name: String, age: TimeInterval) -> UpgradeHistoryEntry {
+        UpgradeHistoryEntry(packageName: name, kind: .formula, startedAt: now.addingTimeInterval(-age), endedAt: now.addingTimeInterval(-age),
+                            result: .succeeded, exitCode: 0, command: "brew upgrade \(name)", oldVersion: "1", newVersion: "2", output: "ok")
+    }
+    let expired = entry("expired", age: 10 * 86_400)
+    let recent = entry("recent", age: 2 * 86_400)
+    try temporary.store.save(expired, retentionDays: 30, now: now)
+    try temporary.store.save(recent, retentionDays: 30, now: now)
+    let defaults = MemoryPreferences()
+    let model = BrewerModel(client: MockBrewClient(), historyStore: temporary.store, preferences: defaults, now: { now })
+    await model.waitForHistoryPersistence()
+    #expect(model.history.count == 2)
+    model.setHistoryRetentionDays(7)
+    #expect(model.history.map(\.packageName) == ["recent"])
+    await model.waitForHistoryPersistence()
+    #expect(temporary.store.load(retentionDays: 30, now: now).map(\.packageName) == ["recent"])
+}
+
+@Test @MainActor func periodicCheckPrunesExpiredHistoryUsingInjectedClockAndSleeper() async throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let start = Date()
+    let entry = UpgradeHistoryEntry(packageName: "aging", kind: .formula, startedAt: start.addingTimeInterval(-6 * 86_400),
+                                    endedAt: start.addingTimeInterval(-6 * 86_400), result: .succeeded, exitCode: 0,
+                                    command: "brew upgrade aging", oldVersion: "1", newVersion: "2", output: "ok")
+    try temporary.store.save(entry, retentionDays: 30, now: start)
+    let defaults = MemoryPreferences()
+    defaults.set(7, forKey: HistoryStore.retentionDaysKey)
+    let clock = MutableTestClock(start)
+    let sleeper = DeterministicSleeper()
+    let client = MockBrewClient()
+    let model = BrewerModel(client: client, historyStore: temporary.store, preferences: defaults,
+                            sleeper: { try await sleeper.sleep($0) }, now: { clock.now() })
+    await model.waitForHistoryPersistence()
+    #expect(model.history.count == 1)
+    model.start()
+    await client.waitForCallCount(2)
+    await model.waitUntilIdle()
+    await sleeper.waitForRequests(1)
+    clock.advance(2 * 86_400)
+    await sleeper.releaseOne()
+    await client.waitForCallCount(4)
+    await model.waitUntilIdle()
+    await model.waitForHistoryPersistence()
+    #expect(model.history.isEmpty)
+    #expect(temporary.store.load(retentionDays: 30, now: clock.now()).isEmpty)
+    model.stop()
+}
+
+@Test @MainActor func loginItemActionsAndErrorsAreModelObservable() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let defaults = MemoryPreferences()
+    let manager = MockLoginItems()
+    let model = BrewerModel(client: MockBrewClient(), historyStore: temporary.store, preferences: defaults, loginItems: manager)
+    model.setLaunchAtLogin(true)
+    #expect(model.loginItemStatus == .enabled && model.loginItemError == nil)
+    #expect(manager.registers == 1)
+    model.setLaunchAtLogin(false)
+    #expect(model.loginItemStatus == .notRegistered && manager.unregisters == 1)
+    manager.status = .requiresApproval
+    model.refreshLoginItemStatus()
+    model.openLoginItemSettings()
+    #expect(model.loginItemStatus == .requiresApproval && manager.openedSettings == 1)
+    manager.registerError = TestFailure()
+    model.setLaunchAtLogin(true)
+    #expect(model.loginItemError != nil)
+}
+
+@Test @MainActor func oneSidedSearchFailureKeepsResultsAndLogsSingleError() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let defaults = MemoryPreferences()
+    let result = PackageSearchResult(reference: .init(name: "match", kind: .formula))
+    let client = MockBrewClient(searchResults: [.formula: [result]])
+    await client.setSearchFailure(BrewFailure(exitCode: 8, stderr: "network error", command: "brew search"), kind: .cask)
+    let model = BrewerModel(client: client, historyStore: temporary.store, preferences: defaults)
+    model.searchPackages("match")
+    await model.waitForReadTasks()
+    #expect(model.searchResults == [result])
+    #expect(model.log.components(separatedBy: "failed (exit 8)").count == 2)
+}
+
+@Test @MainActor func cleanupUsesQueueRecordsHistoryAndRefreshesInventory() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let defaults = MemoryPreferences()
+    let client = MockBrewClient()
+    let model = BrewerModel(client: client, historyStore: temporary.store, preferences: defaults)
+    model.cleanUp()
+    await client.waitForCallCount(2)
+    await model.waitUntilIdle()
+    #expect(await client.recordedCalls().map(\.command) == ["brew cleanup", "brew outdated --json=v2"])
+    #expect(await client.installedCallCount == 1)
+    #expect(model.history.first?.operation == .cleanup)
+    #expect(model.history.first?.packageName == "Homebrew")
+    #expect(model.history.first?.oldVersion == nil && model.history.first?.newVersion == nil)
+    await model.waitForHistoryPersistence()
+}
+
+@Test @MainActor func cleanupFailureAndCancellationAreRecorded() async throws {
+    let referenceFailure = BrewFailure(exitCode: 9, stderr: "permission denied", command: "brew cleanup")
+    let failedStore = TemporaryHistoryStore()
+    defer { failedStore.cleanup() }
+    let failedDefaults = MemoryPreferences()
+    let failedClient = MockBrewClient(failure: referenceFailure)
+    let failedModel = BrewerModel(client: failedClient, historyStore: failedStore.store,
+                                  preferences: failedDefaults)
+    failedModel.cleanUp()
+    await failedClient.waitForCallCount(1)
+    await failedModel.waitUntilIdle()
+    #expect(failedModel.history.first?.result == .failed)
+    #expect(failedModel.history.first?.exitCode == 9)
+    await failedModel.waitForHistoryPersistence()
+
+    let cancelledStore = TemporaryHistoryStore()
+    defer { cancelledStore.cleanup() }
+    let cancelledDefaults = MemoryPreferences()
+    let cancelledClient = MockBrewClient()
+    await cancelledClient.pause("brew cleanup")
+    let cancelledModel = BrewerModel(client: cancelledClient, historyStore: cancelledStore.store,
+                                     preferences: cancelledDefaults)
+    cancelledModel.cleanUp()
+    await cancelledClient.waitForCallCount(1)
+    let running = try #require(cancelledModel.running)
+    cancelledModel.cancel(running.id)
+    await cancelledModel.waitUntilIdle()
+    #expect(cancelledModel.history.first?.result == .cancelled)
+    #expect(cancelledModel.history.first?.operation == .cleanup)
+    await cancelledModel.waitForHistoryPersistence()
+}
+
+@Test @MainActor func cleanupGuardsDuplicatesAndSuccessClearsFailureAndPreview() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let defaults = MemoryPreferences()
+    let client = MockBrewClient(failure: BrewFailure(exitCode: 4, stderr: "failed", command: "brew cleanup"))
+    let model = BrewerModel(client: client, historyStore: temporary.store, preferences: defaults)
+    model.cleanUp()
+    await client.waitForCallCount(1)
+    await model.waitUntilIdle()
+    #expect(model.failures["formula:Homebrew"] != nil)
+    await client.setFailure(nil)
+    await client.setCleanupPreview(CleanupPreview(itemCount: 2, bytesToFree: 10_000))
+    model.checkCleanup()
+    await model.waitForReadTasks()
+    #expect(model.cleanupPreview?.itemCount == 2)
+    await client.pause("brew cleanup")
+    model.cleanUp()
+    await client.waitForCallCount(2)
+    model.cleanUp()
+    #expect(model.waiting.isEmpty)
+    #expect(model.running?.packageID == "formula:Homebrew")
+    await client.resume("brew cleanup")
+    await client.waitForCallCount(3)
+    await model.waitUntilIdle()
+    #expect(await client.recordedCalls().filter { $0.command == "brew cleanup" }.count == 2)
+    #expect(model.failures["formula:Homebrew"] == nil)
+    #expect(model.cleanupPreview == nil)
+    #expect(model.history.first?.result == .succeeded)
+    await model.waitForHistoryPersistence()
+}
 
 @Test func installedInventoryAndSearchParsersPreserveM3Fields() throws {
     let bundle = Bundle(for: TestBundleToken.self)
@@ -57,6 +325,7 @@ private final class TestBundleToken {}
     #expect(await client.recordedCalls().map(\.command) == ["brew install --cask sample-app", "brew outdated --json=v2",
                                                             "brew uninstall --cask sample-app", "brew outdated --json=v2"])
     #expect(await client.installedCallCount == 2)
+    await model.waitForHistoryPersistence()
 }
 
 @Test @MainActor func formulaMutationsUseExactQueuedCommandsAndRefresh() async {
@@ -215,6 +484,7 @@ private final class TemporaryHistoryStore {
     await client.waitForCallCount(3)
     await model.waitUntilIdle()
     #expect(model.failures[reference.id] != nil)
+    await model.waitForHistoryPersistence()
 }
 
 @Test func parsesAllFormulaAndCaskFieldsAndRejectsInvalidJSON() throws {

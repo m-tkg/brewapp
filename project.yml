@@ -36,3 +36,13 @@ targets:
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: io.github.m-tkg.BrewerTests
       GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Brewer:
+    build:
+      targets:
+        Brewer: all
+        BrewerTests: [test]
+    test:
+      targets:
+        - BrewerTests
+      gatherCoverageData: false

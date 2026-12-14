@@ -130,6 +130,11 @@ struct MenuPopover: View {
                     openWindow(id: "main")
                     NSApp.activate()
                 }
+                Button("Clean Up…") {
+                    model.selection = "Settings"
+                    openWindow(id: "main")
+                    NSApp.activate()
+                }
                 Button("Quit Brewer") { NSApplication.shared.terminate(nil) }
             }
         }

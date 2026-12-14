@@ -7,6 +7,7 @@ public enum BrewOperation: Sendable {
     case upgrade(OutdatedPackage)
     case install(PackageReference), uninstall(PackageReference), pin(String), unpin(String)
     case installed, search(PackageReference.Kind, String), info(PackageReference)
+    case cleanup, cleanupPreview
 
     var arguments: [String] {
         switch self {
@@ -20,11 +21,44 @@ public enum BrewOperation: Sendable {
         case .installed: ["info", "--json=v2", "--installed"]
         case .search(let kind, let query): ["search", kind == .cask ? "--cask" : "--formula", "--", query]
         case .info(let package): ["info", "--json=v2"] + package.kind.flag + [package.name]
+        case .cleanup: ["cleanup"]
+        case .cleanupPreview: ["cleanup", "-n"]
         }
     }
 
     var command: String { "brew " + arguments.joined(separator: " ") }
     var package: OutdatedPackage? { if case .upgrade(let package) = self { package } else { nil } }
+}
+
+public struct CleanupPreview: Sendable, Equatable {
+    public let itemCount: Int
+    public let bytesToFree: Int64?
+    public var formattedSize: String? {
+        guard let bytesToFree else { return nil }
+        let units: [(Int64, String)] = [(1_073_741_824, "GB"), (1_048_576, "MB"), (1_024, "KB")]
+        for (scale, unit) in units where bytesToFree >= scale {
+            return String(format: "%.1f %@", Double(bytesToFree) / Double(scale), unit)
+        }
+        return "\(bytesToFree) bytes"
+    }
+    public static func parse(_ text: String) -> CleanupPreview {
+        let lines = text.split(whereSeparator: \.isNewline).map(String.init)
+        let sizeLine = lines.first { $0.localizedCaseInsensitiveContains("would free approximately") }
+        var bytes: Int64?
+        if let sizeLine, let match = sizeLine.range(of: #"([0-9]+(?:\.[0-9]+)?)\s*(KB|MB|GB)"#, options: .regularExpression)?.lowerBound {
+            let value = String(sizeLine[match...])
+            if let range = value.range(of: #"[0-9]+(?:\.[0-9]+)?"#, options: .regularExpression), let number = Double(value[range]) {
+                let unit = value.dropFirst(range.upperBound.utf16Offset(in: value)).trimmingCharacters(in: .whitespaces).uppercased()
+                let multiplier: Double = unit.hasPrefix("GB") ? 1_073_741_824 : unit.hasPrefix("MB") ? 1_048_576 : 1_024
+                bytes = Int64(number * multiplier)
+            }
+        }
+        let targets = lines.filter { line in
+            let value = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !value.isEmpty && !value.hasPrefix("==>") && !value.hasPrefix("warning:") && !value.hasPrefix("error:")
+        }
+        return CleanupPreview(itemCount: targets.count, bytesToFree: bytes)
+    }
 }
 
 public struct PackageReference: Hashable, Sendable, Identifiable {
@@ -172,12 +206,18 @@ public protocol BrewClient: Sendable {
     func installed(output: @escaping @Sendable (String) -> Void) async throws -> [InstalledPackage]
     func search(_ kind: PackageReference.Kind, query: String, output: @escaping @Sendable (String) -> Void) async throws -> [PackageSearchResult]
     func info(_ reference: PackageReference, output: @escaping @Sendable (String) -> Void) async throws -> InstalledPackage?
+    func cleanupPreview() async throws -> CleanupPreview
 }
 
 public extension BrewClient {
     func installed(output: @escaping @Sendable (String) -> Void) async throws -> [InstalledPackage] { [] }
     func search(_ kind: PackageReference.Kind, query: String, output: @escaping @Sendable (String) -> Void) async throws -> [PackageSearchResult] { [] }
     func info(_ reference: PackageReference, output: @escaping @Sendable (String) -> Void) async throws -> InstalledPackage? { nil }
+    func cleanupPreview() async throws -> CleanupPreview {
+        let capture = BrewTextCapture()
+        _ = try await run(.cleanupPreview) { capture.append($0) }
+        return CleanupPreview.parse(capture.value)
+    }
 }
 
 public struct ProcessBrewClient: BrewClient {
@@ -234,6 +274,14 @@ public struct ProcessBrewClient: BrewClient {
         let result = try await execute(executableURL: brewURL, arguments: op.arguments, bufferStdout: true,
                                        command: op.command, environment: brewEnvironment, output: output)
         return try await Task.detached(priority: .userInitiated) { try InstalledPackageParser.parseInfo(result.stdout, reference: reference) }.value
+    }
+
+    public func cleanupPreview() async throws -> CleanupPreview {
+        guard let brewURL else { throw BrewClientError.unavailable }
+        let operation = BrewOperation.cleanupPreview
+        let result = try await execute(executableURL: brewURL, arguments: operation.arguments, bufferStdout: true,
+                                       command: operation.command, environment: brewEnvironment, output: { _ in })
+        return CleanupPreview.parse(String(decoding: result.stdout, as: UTF8.self))
     }
 
     func execute(executableURL: URL, arguments: [String], bufferStdout: Bool, command: String,
@@ -560,6 +608,8 @@ public actor MockBrewClient: BrewClient {
     public private(set) var infoCalls: [PackageReference] = []
     public var searchResults: [PackageReference.Kind: [PackageSearchResult]]
     public var infoResults: [String: InstalledPackage]
+    public var cleanupPreviewValue = CleanupPreview(itemCount: 0, bytesToFree: nil)
+    public private(set) var cleanupPreviewCallCount = 0
     private var failure: BrewFailure?
     private var unexpectedFailure: String?
     private var callWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
@@ -597,6 +647,13 @@ public actor MockBrewClient: BrewClient {
         if let gate = infoGates[reference.id] { try await gate.wait() }
         return infoResults[reference.id]
     }
+
+    public func cleanupPreview() async throws -> CleanupPreview {
+        cleanupPreviewCallCount += 1
+        if let failure { throw BrewClientError.failed(failure) }
+        return cleanupPreviewValue
+    }
+    public func setCleanupPreview(_ preview: CleanupPreview) { cleanupPreviewValue = preview }
 
     public func setSearchFailure(_ failure: BrewFailure?, kind: PackageReference.Kind) {
         searchFailures[kind] = failure
@@ -637,6 +694,13 @@ public actor MockBrewClient: BrewClient {
         if calls.count >= count { return }
         await withCheckedContinuation { callWaiters.append((count, $0)) }
     }
+}
+
+private final class BrewTextCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = ""
+    var value: String { lock.lock(); defer { lock.unlock() }; return storage }
+    func append(_ text: String) { lock.lock(); storage += text; lock.unlock() }
 }
 
 private actor MockOperationGate {

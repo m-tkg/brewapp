@@ -1,7 +1,7 @@
 import Foundation
 
 public struct UpgradeHistoryEntry: Codable, Identifiable, Sendable, Equatable {
-    public enum Operation: String, Codable, Sendable { case upgrade, install, uninstall, pin, unpin }
+    public enum Operation: String, Codable, Sendable { case upgrade, install, uninstall, pin, unpin, cleanup }
     public enum Result: String, Codable, Sendable { case succeeded, failed, cancelled }
 
     public let id: UUID
@@ -43,7 +43,7 @@ public struct HistoryStore: Sendable {
 
     public static let discarding = HistoryStore(directory: FileManager.default.temporaryDirectory, isEnabled: false)
 
-    public func load(retentionDays: Int = Self.currentRetentionDays, now: Date = .now) -> [UpgradeHistoryEntry] {
+    public func load(retentionDays: Int = Self.defaultRetentionDays, now: Date = .now) -> [UpgradeHistoryEntry] {
         guard isEnabled else { return [] }
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return [] }
@@ -56,7 +56,7 @@ public struct HistoryStore: Sendable {
         return entries.sorted { $0.startedAt > $1.startedAt }
     }
 
-    public func save(_ entry: UpgradeHistoryEntry, retentionDays: Int = Self.currentRetentionDays, now: Date = .now) throws {
+    public func save(_ entry: UpgradeHistoryEntry, retentionDays: Int = Self.defaultRetentionDays, now: Date = .now) throws {
         guard isEnabled else { return }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let formatter = ISO8601DateFormatter()
@@ -68,12 +68,7 @@ public struct HistoryStore: Sendable {
         pruneUsingStartedAt(retentionDays: retentionDays, now: now)
     }
 
-    public static var currentRetentionDays: Int {
-        let configured = UserDefaults.standard.integer(forKey: retentionDaysKey)
-        return configured == 0 ? defaultRetentionDays : max(0, configured)
-    }
-
-    public static func cutoff(retentionDays: Int = currentRetentionDays, now: Date = .now) -> Date {
+    public static func cutoff(retentionDays: Int = defaultRetentionDays, now: Date = .now) -> Date {
         now.addingTimeInterval(-Double(max(0, retentionDays)) * 86_400)
     }
 
@@ -104,6 +99,16 @@ public struct HistoryStore: Sendable {
         for url in urls where url.pathExtension == "json" { try? FileManager.default.removeItem(at: url) }
     }
 
+    public func prune(retentionDays: Int, now: Date = .now) {
+        guard isEnabled else { return }
+        let cutoff = Self.cutoff(retentionDays: retentionDays, now: now)
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        for url in urls where url.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: url), let entry = try? JSONDecoder().decode(UpgradeHistoryEntry.self, from: data) else { continue }
+            if entry.endedAt < cutoff { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+
     private func fileURL(for entry: UpgradeHistoryEntry) -> URL {
         let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let name = formatter.string(from: entry.startedAt).replacingOccurrences(of: ":", with: "-")
@@ -130,13 +135,16 @@ public actor HistoryRepository {
         self.afterLoad = afterLoad
     }
 
-    public func load() async -> [UpgradeHistoryEntry] {
-        let entries = store.load()
+    public func load(retentionDays: Int = HistoryStore.defaultRetentionDays) async -> [UpgradeHistoryEntry] {
+        let entries = store.load(retentionDays: retentionDays)
         await afterLoad(entries)
         return entries
     }
 
-    public func save(_ entry: UpgradeHistoryEntry) { try? store.save(entry) }
+    public func save(_ entry: UpgradeHistoryEntry, retentionDays: Int = HistoryStore.defaultRetentionDays, now: Date = .now) {
+        try? store.save(entry, retentionDays: retentionDays, now: now)
+    }
     public func delete(_ entry: UpgradeHistoryEntry) { store.delete(entry) }
     public func deleteAll() { store.deleteAll() }
+    public func prune(retentionDays: Int, now: Date = .now) { store.prune(retentionDays: retentionDays, now: now) }
 }

@@ -5,11 +5,12 @@ import SwiftUI
     @State private var model: BrewerModel
 
     init() {
-        let model = BrewerModel()
-        _model = State(initialValue: model)
         let environment = ProcessInfo.processInfo.environment
         let isTestHost = environment["XCTestConfigurationFilePath"] != nil
             || environment["XCTestBundlePath"] != nil
+        let preferences: any PreferencesStoring = isTestHost ? MemoryPreferences() : UserDefaultsPreferences(.standard)
+        let model = BrewerModel(preferences: preferences)
+        _model = State(initialValue: model)
         if !isTestHost { model.start() }
     }
 

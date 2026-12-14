@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import ServiceManagement
 
 private extension String { var nonEmpty: String? { isEmpty ? nil : self } }
 
@@ -33,6 +34,12 @@ public final class BrewerModel {
     public private(set) var searchDetail: InstalledPackage?
     public private(set) var log = ""
     public private(set) var lastChecked: Date?
+    public private(set) var cleanupPreview: CleanupPreview?
+    public private(set) var cleanupChecking = false
+    public private(set) var checkInterval: TimeInterval
+    public private(set) var historyRetentionDays: Int
+    public private(set) var loginItemStatus: SMAppService.Status
+    public private(set) var loginItemError: String?
     public private(set) var running: QueuedOperation?
     public private(set) var waiting: [QueuedOperation] = []
     public private(set) var failures: [String: PackageFailure] = [:]
@@ -52,16 +59,33 @@ public final class BrewerModel {
     @ObservationIgnored private var pollingTask: Task<Void, Never>?
     @ObservationIgnored private let logSink: LogSink
     @ObservationIgnored private let historyRepository: HistoryRepository
+    @ObservationIgnored private let preferences: any PreferencesStoring
+    @ObservationIgnored private let loginItems: any LoginItemManaging
+    @ObservationIgnored private let sleeper: @Sendable (TimeInterval) async throws -> Void
+    @ObservationIgnored private let now: @Sendable () -> Date
+    @ObservationIgnored private var cleanupCheckTask: Task<Void, Never>?
     @ObservationIgnored private var historyIOTail: Task<Void, Never>?
     @ObservationIgnored private var historyGeneration = 0
     @ObservationIgnored private var deletedHistoryIDs: Set<UUID> = []
     @ObservationIgnored private var idleWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(client: any BrewClient = ProcessBrewClient(), historyStore: HistoryStore? = nil,
-                historyRepository: HistoryRepository? = nil) {
+                historyRepository: HistoryRepository? = nil, preferences: any PreferencesStoring = MemoryPreferences(),
+                loginItems: any LoginItemManaging = SystemLoginItemManager(),
+                sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+                now: @escaping @Sendable () -> Date = { .now }) {
         self.client = client
         let environment = ProcessInfo.processInfo.environment
         let isTestHost = environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil
+        self.preferences = preferences
+        self.loginItems = loginItems
+        self.loginItemStatus = loginItems.status
+        self.sleeper = sleeper
+        self.now = now
+        let configuredInterval = self.preferences.double(forKey: "checkIntervalSeconds")
+        self.checkInterval = configuredInterval == 0 ? 3_600 : configuredInterval
+        let retention = self.preferences.integer(forKey: HistoryStore.retentionDaysKey)
+        self.historyRetentionDays = retention == 0 ? HistoryStore.defaultRetentionDays : retention
         let store = historyStore ?? (isTestHost ? .discarding : HistoryStore())
         self.historyRepository = historyRepository ?? HistoryRepository(store: store)
         self.logSink = LogSink()
@@ -69,11 +93,21 @@ public final class BrewerModel {
         let repository = self.historyRepository
         let generation = self.historyGeneration
         historyIOTail = Task { @MainActor [weak self] in
-            let loaded = await repository.load()
+            let loaded = await repository.load(retentionDays: self?.historyRetentionDays ?? HistoryStore.defaultRetentionDays)
             guard let self else { return }
             self.mergeLoadedHistory(loaded, generation: generation)
         }
     }
+
+    public func refreshLoginItemStatus() { loginItemStatus = loginItems.status }
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled { try loginItems.register() } else { try loginItems.unregister() }
+            loginItemError = nil
+        } catch { loginItemError = error.localizedDescription }
+        refreshLoginItemStatus()
+    }
+    public func openLoginItemSettings() { loginItems.openSettings() }
 
     public var busyPackageIDs: Set<String> {
         Set(waiting.compactMap(\.packageID) + (running?.packageID.map { [$0] } ?? []))
@@ -89,6 +123,66 @@ public final class BrewerModel {
             } catch {
                 self.appendToLog("\n\(error.localizedDescription)\n")
             }
+        }
+    }
+
+    public func setCheckInterval(_ interval: TimeInterval) {
+        guard interval != checkInterval else { return }
+        checkInterval = interval
+        preferences.set(interval, forKey: "checkIntervalSeconds")
+        if pollingTask != nil { restartPollingTimer() }
+    }
+
+    public func setHistoryRetentionDays(_ days: Int) {
+        guard days != historyRetentionDays else { return }
+        historyRetentionDays = days
+        preferences.set(days, forKey: HistoryStore.retentionDaysKey)
+        let cutoff = HistoryStore.cutoff(retentionDays: days, now: now())
+        history.removeAll { $0.endedAt < cutoff }
+        if let selectedHistoryID, !history.contains(where: { $0.id == selectedHistoryID }) { self.selectedHistoryID = nil }
+        let timestamp = now()
+        enqueueHistoryIO { await $0.prune(retentionDays: days, now: timestamp) }
+    }
+
+    public func checkCleanup() {
+        guard cleanupCheckTask == nil else { return }
+        cleanupChecking = true
+        cleanupCheckTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                self.cleanupPreview = try await self.client.cleanupPreview()
+            } catch { self.appendToLog("\n\(error.localizedDescription)\n") }
+            self.cleanupChecking = false
+            self.cleanupCheckTask = nil
+        }
+    }
+
+    public func cleanUp() {
+        let packageID = "formula:Homebrew"
+        guard !busyPackageIDs.contains(packageID) else { return }
+        enqueue(title: "Cleaning up Homebrew", packageID: packageID) {
+            let started = self.now(), id = UUID(), capture = UpgradeOutputCapture()
+            var result: UpgradeHistoryEntry.Result = .succeeded
+            var code: Int32? = 0
+            do { _ = try await self.client.run(.cleanup) { [sink = self.logSink, capture] text in capture.append(text); sink.receive(text) } }
+            catch is CancellationError { result = .cancelled; code = nil; self.appendToLog("\nCleanup cancelled.\n") }
+            catch {
+                result = .failed
+                let failure: BrewFailure
+                if case BrewClientError.failed(let value) = error { failure = value }
+                else { failure = BrewFailure(exitCode: -1, stderr: error.localizedDescription, command: "brew cleanup") }
+                code = failure.exitCode
+                self.failures["formula:Homebrew"] = PackageFailure(packageID: "formula:Homebrew", failure: failure, historyEntryID: id, source: .packageMutation)
+                self.appendToLog("\n\(error.localizedDescription)\n")
+            }
+            if result == .succeeded {
+                self.failures[packageID] = nil
+                self.cleanupPreview = nil
+                await self.refreshOutdatedNow(); _ = await self.refreshInstalledNow()
+            }
+            self.insertHistory(UpgradeHistoryEntry(id: id, packageName: "Homebrew", kind: .formula, operation: .cleanup,
+                startedAt: started, endedAt: self.now(), result: result, exitCode: code, command: "brew cleanup",
+                oldVersion: nil, newVersion: nil, output: capture.value))
         }
     }
 
@@ -141,7 +235,7 @@ public final class BrewerModel {
             catch is CancellationError { return }
             catch { errors.append(error) }
             guard !Task.isCancelled, self.searchRequestID == requestID else { return }
-            if results.isEmpty, errors.count == 2 { self.appendToLog("\n\(errors[0].localizedDescription)\n") }
+            if !errors.isEmpty { self.appendToLog("\n\(errors[0].localizedDescription)\n") }
             self.searchResults = results
         }
     }
@@ -182,7 +276,7 @@ public final class BrewerModel {
         guard !busyPackageIDs.contains(reference.id) else { return }
         let command = operation(reference)
         enqueue(title: command.command, packageID: reference.id) {
-            let started = Date(), id = UUID(), capture = UpgradeOutputCapture()
+            let started = self.now(), id = UUID(), capture = UpgradeOutputCapture()
             var result: UpgradeHistoryEntry.Result = .succeeded
             var code: Int32? = 0
             do { _ = try await self.client.run(command) { [sink = self.logSink] text in capture.append(text); sink.receive(text) } }
@@ -204,7 +298,7 @@ public final class BrewerModel {
                 if historyOperation == .install { afterVersion = refreshed?.first(where: { $0.id == reference.id })?.version.nonEmpty }
             }
             let entry = UpgradeHistoryEntry(id: id, packageName: reference.name, kind: reference.kind == .cask ? .cask : .formula,
-                operation: historyOperation, startedAt: started, endedAt: .now, result: result, exitCode: code,
+                operation: historyOperation, startedAt: started, endedAt: self.now(), result: result, exitCode: code,
                 command: command.command, oldVersion: oldVersion, newVersion: afterVersion, output: capture.value)
             self.insertHistory(entry)
         }
@@ -236,10 +330,18 @@ public final class BrewerModel {
     public func start() {
         guard pollingTask == nil else { return }
         refresh()
-        pollingTask = Task { [weak self] in
+        restartPollingTimer()
+    }
+
+    private func restartPollingTimer() {
+        pollingTask?.cancel()
+        let sleep = sleeper
+        pollingTask = Task { [weak self, sleep] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(3_600)) } catch { return }
+                guard let interval = self?.checkInterval else { return }
+                do { try await sleep(interval) } catch { return }
                 guard !Task.isCancelled else { return }
+                self?.pruneExpiredHistoryInMemory()
                 self?.refresh()
             }
         }
@@ -278,6 +380,7 @@ public final class BrewerModel {
         await installedTask?.value
         await searchTask?.value
         await infoTask?.value
+        await cleanupCheckTask?.value
     }
 
     private func enqueue(title: String, package: OutdatedPackage? = nil, packageID: String? = nil,
@@ -300,7 +403,8 @@ public final class BrewerModel {
     private func mergeLoadedHistory(_ loaded: [UpgradeHistoryEntry], generation: Int) {
         guard generation == historyGeneration else { return }
         let currentIDs = Set(history.map(\.id))
-        history = (history + loaded.filter { !currentIDs.contains($0.id) && !deletedHistoryIDs.contains($0.id) })
+        let cutoff = HistoryStore.cutoff(retentionDays: historyRetentionDays, now: now())
+        history = (history + loaded.filter { !currentIDs.contains($0.id) && !deletedHistoryIDs.contains($0.id) && $0.endedAt >= cutoff })
             .sorted { $0.startedAt > $1.startedAt }
     }
 
@@ -332,7 +436,7 @@ public final class BrewerModel {
 
     @discardableResult
     private func performUpgrade(_ package: OutdatedPackage) async -> Bool {
-        let startedAt = Date()
+        let startedAt = now()
         let entryID = UUID()
         let capture = UpgradeOutputCapture()
         var outcome: UpgradeHistoryEntry.Result = .succeeded
@@ -352,7 +456,7 @@ public final class BrewerModel {
             appendToLog("\n\(error.localizedDescription)\n")
         }
         let entry = UpgradeHistoryEntry(id: entryID, packageName: package.name, kind: package.kind, startedAt: startedAt,
-                                        endedAt: .now, result: outcome, exitCode: exitCode,
+                                        endedAt: now(), result: outcome, exitCode: exitCode,
                                         command: BrewOperation.upgrade(package).command,
                                         oldVersion: package.installedVersions.isEmpty ? nil : package.installedVersions.joined(separator: ", "),
                                         newVersion: outcome == .succeeded ? package.currentVersion : nil,
@@ -362,18 +466,29 @@ public final class BrewerModel {
     }
 
     private func insertHistory(_ entry: UpgradeHistoryEntry) {
-        let cutoff = HistoryStore.cutoff()
+        let cutoff = HistoryStore.cutoff(retentionDays: historyRetentionDays, now: now())
         history.removeAll { $0.endedAt < cutoff }
         if let selectedHistoryID, !history.contains(where: { $0.id == selectedHistoryID }) { self.selectedHistoryID = nil }
         history.insert(entry, at: 0)
-        enqueueHistoryIO { await $0.save(entry) }
+        let retentionDays = historyRetentionDays
+        let timestamp = now()
+        enqueueHistoryIO { await $0.save(entry, retentionDays: retentionDays, now: timestamp) }
+    }
+
+    private func pruneExpiredHistoryInMemory() {
+        let cutoff = HistoryStore.cutoff(retentionDays: historyRetentionDays, now: now())
+        history.removeAll { $0.endedAt < cutoff }
+        if let selectedHistoryID, !history.contains(where: { $0.id == selectedHistoryID }) { self.selectedHistoryID = nil }
+        let days = historyRetentionDays
+        let timestamp = now()
+        enqueueHistoryIO { await $0.prune(retentionDays: days, now: timestamp) }
     }
 
     private func refreshOutdatedNow() async {
         do {
             let result = try await client.run(.outdated) { [logSink] text in logSink.receive(text) }
             packages = result
-            lastChecked = .now
+            lastChecked = now()
             let activeIDs = Set(result.map(\.id))
             failures = failures.filter { $0.value.source != .upgrade || activeIDs.contains($0.key) }
         } catch is CancellationError {
