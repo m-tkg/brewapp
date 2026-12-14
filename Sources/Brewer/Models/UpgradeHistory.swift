@@ -1,7 +1,7 @@
 import Foundation
 
 public struct UpgradeHistoryEntry: Codable, Identifiable, Sendable, Equatable {
-    public enum Operation: String, Codable, Sendable { case upgrade }
+    public enum Operation: String, Codable, Sendable { case upgrade, install, uninstall, pin, unpin }
     public enum Result: String, Codable, Sendable { case succeeded, failed, cancelled }
 
     public let id: UUID
@@ -13,13 +13,13 @@ public struct UpgradeHistoryEntry: Codable, Identifiable, Sendable, Equatable {
     public let result: Result
     public let exitCode: Int32?
     public let command: String
-    public let oldVersion: String
+    public let oldVersion: String?
     public let newVersion: String?
     public let output: String
 
     public init(id: UUID = UUID(), packageName: String, kind: OutdatedPackage.Kind, operation: Operation = .upgrade,
                 startedAt: Date, endedAt: Date, result: Result, exitCode: Int32?, command: String,
-                oldVersion: String, newVersion: String?, output: String) {
+                oldVersion: String?, newVersion: String?, output: String) {
         self.id = id; self.packageName = packageName; self.kind = kind; self.operation = operation
         self.startedAt = startedAt; self.endedAt = endedAt; self.result = result; self.exitCode = exitCode
         self.command = command; self.oldVersion = oldVersion; self.newVersion = newVersion

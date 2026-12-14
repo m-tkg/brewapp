@@ -5,12 +5,216 @@ import Testing
 
 private final class TestBundleToken {}
 
+@Test func installedInventoryAndSearchParsersPreserveM3Fields() throws {
+    let bundle = Bundle(for: TestBundleToken.self)
+    let url = try #require(bundle.url(forResource: "installed", withExtension: "json"))
+    let packages = try InstalledPackageParser.parse(Data(contentsOf: url))
+    let formula = try #require(packages.first { !$0.dependencies.isEmpty })
+    #expect(formula.reference.kind == .formula)
+    #expect(!formula.version.isEmpty)
+    #expect(formula.dependencies.contains("sample-lib"))
+    #expect(!formula.pinned)
+    let dependency = try #require(packages.first { $0.reference.name == formula.dependencies[0] })
+    #expect(!dependency.installedOnRequest)
+    #expect(dependency.dependents == [formula.reference.name])
+    #expect(packages.contains { $0.installedOnRequest })
+    let tapDependency = try #require(packages.first { $0.reference.name == "dep" && $0.reference.kind == .formula })
+    #expect(tapDependency.fullName == "example/tap/dep")
+    #expect(tapDependency.pinned)
+    #expect(tapDependency.dependents == ["consumer"])
+    #expect(packages.first { $0.reference.name == "dep" && $0.reference.kind == .cask }?.dependents.isEmpty == true)
+    let cask = try #require(packages.first { $0.reference.kind == .cask })
+    #expect(cask.version == "2.0.0")
+    #expect(cask.outdated)
+    #expect(InstalledPackageParser.parseSearch("==> Formulae\nfoo\n   \nbar\n\n==> Casks\n", kind: .formula).map { $0.reference.name } == ["foo", "bar"])
+    #expect(BrewOperation.search(.formula, "query").arguments == ["search", "--formula", "--", "query"])
+    #expect(BrewOperation.search(.cask, "query").arguments == ["search", "--cask", "--", "query"])
+    #expect(BrewOperation.uninstall(.init(name: "cask", kind: .cask)).arguments == ["uninstall", "--cask", "cask"])
+    #expect(ProcessBrewClient.isNoSearchResults(BrewClientError.failed(.init(exitCode: 1, stderr: "Error: No formulae or casks found for query", command: "brew search"))))
+    #expect(!ProcessBrewClient.isNoSearchResults(BrewClientError.failed(.init(exitCode: 2, stderr: "No formulae or casks found", command: "brew search"))))
+}
+
+@Test @MainActor func packageActionsUseQueueRecordOperationAndRejectCaskPin() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let client = MockBrewClient()
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+    let cask = PackageReference(name: "sample-app", kind: .cask)
+    model.install(cask)
+    await client.waitForCallCount(2)
+    await model.waitUntilIdle()
+    #expect(await client.recordedCalls().map(\.command) == ["brew install --cask sample-app", "brew outdated --json=v2"])
+    #expect(model.history.first?.operation == .install)
+    #expect(model.history.first?.oldVersion == nil)
+
+    let installedCask = InstalledPackage(reference: cask, version: "2", description: "", homepage: "", tap: "", pinned: false,
+                                         outdated: false, installedOnRequest: true, dependencies: [])
+    model.uninstall(cask)
+    await client.waitForCallCount(4)
+    await model.waitUntilIdle()
+    model.setPinned(installedCask, pinned: true)
+    await model.waitUntilIdle()
+    #expect(await client.recordedCalls().map(\.command) == ["brew install --cask sample-app", "brew outdated --json=v2",
+                                                            "brew uninstall --cask sample-app", "brew outdated --json=v2"])
+    #expect(await client.installedCallCount == 2)
+}
+
+@Test @MainActor func formulaMutationsUseExactQueuedCommandsAndRefresh() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let reference = PackageReference(name: "demo", kind: .formula)
+    let installed = InstalledPackage(reference: reference, version: "1", description: "", homepage: "", tap: "",
+                                     pinned: false, outdated: false, installedOnRequest: true, dependencies: [])
+    let client = MockBrewClient(installedPackages: [installed])
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+
+    model.install(reference)
+    model.install(reference)
+    await client.waitForCallCount(2)
+    await model.waitUntilIdle()
+    model.uninstall(reference)
+    await client.waitForCallCount(4)
+    await model.waitUntilIdle()
+    model.setPinned(installed, pinned: true)
+    await client.waitForCallCount(6)
+    await model.waitUntilIdle()
+    let pinned = InstalledPackage(reference: reference, version: "1", description: "", homepage: "", tap: "",
+                                  pinned: true, outdated: false, installedOnRequest: true, dependencies: [])
+    model.setPinned(pinned, pinned: false)
+    await client.waitForCallCount(8)
+    await model.waitUntilIdle()
+
+    #expect(await client.recordedCalls().map(\.command) == [
+        "brew install demo", "brew outdated --json=v2", "brew uninstall demo", "brew outdated --json=v2",
+        "brew pin demo", "brew outdated --json=v2", "brew unpin demo", "brew outdated --json=v2"
+    ])
+    #expect(model.history.map(\.operation) == [.unpin, .pin, .uninstall, .install])
+    #expect(model.history.last(where: { $0.operation == .install })?.newVersion == "1")
+    #expect(await client.installedCallCount == 4)
+    await model.waitForHistoryPersistence()
+}
+
+@Test @MainActor func packageMutationFailureAndCancellationAreRecorded() async throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let failedClient = MockBrewClient(failure: BrewFailure(exitCode: 7, stderr: "permission denied", command: "brew install demo"))
+    let failedModel = BrewerModel(client: failedClient, historyStore: temporary.store)
+    let reference = PackageReference(name: "demo", kind: .formula)
+    failedModel.install(reference)
+    await failedClient.waitForCallCount(1)
+    await failedModel.waitUntilIdle()
+    #expect(failedModel.history.first?.result == .failed)
+    #expect(failedModel.history.first?.exitCode == 7)
+    #expect(failedModel.failures[reference.id]?.failure.suggestsTerminal == false)
+    await failedModel.waitForHistoryPersistence()
+
+    let cancelStore = TemporaryHistoryStore()
+    defer { cancelStore.cleanup() }
+    let cancelClient = MockBrewClient()
+    await cancelClient.pause("brew install demo")
+    let cancelModel = BrewerModel(client: cancelClient, historyStore: cancelStore.store)
+    cancelModel.install(reference)
+    await cancelClient.waitForCallCount(1)
+    let running = try #require(cancelModel.running)
+    cancelModel.cancel(running.id)
+    await cancelModel.waitUntilIdle()
+    #expect(cancelModel.history.first?.result == .cancelled)
+    #expect(cancelModel.history.first?.newVersion == nil)
+    await cancelModel.waitForHistoryPersistence()
+}
+
 private final class TemporaryHistoryStore {
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("brewer-history-test-\(UUID().uuidString)", isDirectory: true)
     lazy var store = HistoryStore(directory: directory)
 
     func cleanup() { try? FileManager.default.removeItem(at: directory) }
+}
+
+@Test func historyStoreLoadsM2UpgradeJSONWithStringVersion() throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    try FileManager.default.createDirectory(at: temporary.directory, withIntermediateDirectories: true)
+    let json = #"{"id":"00000000-0000-0000-0000-000000000001","packageName":"legacy","kind":"formula","operation":"upgrade","startedAt":100,"endedAt":101,"result":"succeeded","exitCode":0,"command":"brew upgrade legacy","oldVersion":"1.0","newVersion":"2.0","output":"done"}"#
+    try Data(json.utf8).write(to: temporary.directory.appendingPathComponent("legacy.json"))
+    let entries = temporary.store.load(retentionDays: 10_000, now: Date(timeIntervalSince1970: 102))
+    #expect(entries.count == 1)
+    #expect(entries.first?.operation == .upgrade)
+    #expect(entries.first?.oldVersion == "1.0")
+}
+
+@Test @MainActor func readOperationsAreIndependentAndDoNotCreateHistory() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let formula = PackageReference(name: "formula", kind: .formula)
+    let cask = PackageReference(name: "cask", kind: .cask)
+    let found = PackageSearchResult(reference: formula)
+    let installed = InstalledPackage(reference: formula, version: "1", description: "", homepage: "", tap: "",
+                                     pinned: false, outdated: false, installedOnRequest: true, dependencies: [])
+    let client = MockBrewClient(installedPackages: [installed],
+                                searchResults: [.formula: [found]],
+                                infoResults: [cask.id: InstalledPackage(reference: cask, version: "2", description: "cask info", homepage: "", tap: "", pinned: false, outdated: false, installedOnRequest: true, dependencies: [])])
+    let emptySearch = BrewFailure(exitCode: 1, stderr: "Error: No formulae or casks found for \"query\"", command: "brew search --cask -- query")
+    await client.setSearchFailure(emptySearch, kind: .cask)
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+
+    model.loadInstalled()
+    model.searchPackages("query")
+    await model.waitForReadTasks()
+    #expect(model.installedPackages == [installed])
+    #expect(model.searchResults == [found])
+    #expect(model.running == nil && model.waiting.isEmpty)
+
+    await client.setSearchFailure(emptySearch, kind: .formula)
+    model.searchPackages("missing")
+    await model.waitForReadTasks()
+    #expect(model.searchResults.isEmpty)
+    #expect(model.log.localizedCaseInsensitiveContains("failed (exit 1)"))
+
+    await client.setSearchFailure(nil, kind: .formula)
+    model.selectSearchResult(cask)
+    await client.waitForInfoCallCount(1)
+    await model.waitForReadTasks()
+    #expect(model.searchDetail?.reference == cask)
+    #expect(model.history.isEmpty)
+    #expect(await client.searchCallValues().count == 4)
+}
+
+@Test @MainActor func staleSearchInfoCannotReplaceCurrentSelection() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let first = PackageReference(name: "first", kind: .formula)
+    let second = PackageReference(name: "second", kind: .formula)
+    let client = MockBrewClient(infoResults: [
+        first.id: InstalledPackage(reference: first, version: "1", description: "first", homepage: "", tap: "", pinned: false, outdated: false, installedOnRequest: true, dependencies: []),
+        second.id: InstalledPackage(reference: second, version: "2", description: "second", homepage: "", tap: "", pinned: false, outdated: false, installedOnRequest: true, dependencies: [])
+    ])
+    await client.pauseInfo(first)
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+    model.selectSearchResult(first)
+    await client.waitForInfoCallCount(1)
+    model.selectSearchResult(second)
+    await model.waitForReadTasks()
+    #expect(model.selectedSearchPackage == second)
+    #expect(model.searchDetail?.reference == second)
+}
+
+@Test @MainActor func packageMutationFailuresSurviveOutdatedRefresh() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let reference = PackageReference(name: "not-outdated", kind: .formula)
+    let failure = BrewFailure(exitCode: 4, stderr: "operation failed", command: "brew install not-outdated")
+    let client = MockBrewClient(failure: failure)
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+    model.install(reference)
+    await client.waitForCallCount(1)
+    await model.waitUntilIdle()
+    #expect(model.failures[reference.id] != nil)
+    await client.setFailure(nil)
+    model.refresh()
+    await client.waitForCallCount(3)
+    await model.waitUntilIdle()
+    #expect(model.failures[reference.id] != nil)
 }
 
 @Test func parsesAllFormulaAndCaskFieldsAndRejectsInvalidJSON() throws {
@@ -129,6 +333,7 @@ private final class TemporaryHistoryStore {
                          "brew upgrade --cask cask", "brew outdated --json=v2"])
     #expect(model.history.count == 2)
     #expect(Set(model.history.map(\.packageName)) == ["formula", "cask"])
+    #expect(await client.installedCallCount == 1)
     await model.waitForHistoryPersistence()
 }
 
@@ -154,6 +359,29 @@ private final class TemporaryHistoryStore {
     await model.waitUntilIdle()
     #expect(await client.recordedCalls().map(\.command) == ["brew upgrade first", "brew outdated --json=v2",
                                                               "brew upgrade third", "brew outdated --json=v2"])
+    await model.waitForHistoryPersistence()
+}
+
+@Test @MainActor func readSearchCompletesWhileUpgradeOwnsMutationQueue() async throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let package = OutdatedPackage(name: "blocked", installedVersions: ["1"], currentVersion: "2", kind: .formula)
+    let reference = PackageReference(name: "query-result", kind: .formula)
+    let client = MockBrewClient(searchResults: [.formula: [PackageSearchResult(reference: reference)]])
+    await client.pause("brew upgrade blocked")
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+    model.upgrade(package)
+    await client.waitForCallCount(1)
+    model.searchPackages("query")
+    await model.waitForReadTasks()
+    #expect(model.running?.package?.id == package.id)
+    #expect(model.waiting.isEmpty)
+    #expect(model.searchResults.map(\.reference) == [reference])
+    #expect(model.history.isEmpty)
+    await client.resume("brew upgrade blocked")
+    await client.waitForCallCount(2)
+    await model.waitUntilIdle()
+    #expect(await client.installedCallCount == 1)
     await model.waitForHistoryPersistence()
 }
 
@@ -199,6 +427,7 @@ private final class TemporaryHistoryStore {
     await client.waitForCallCount(6)
     await model.waitUntilIdle()
     #expect(await client.recordedCalls().map(\.command).suffix(2) == ["brew upgrade one", "brew outdated --json=v2"])
+    #expect(await client.installedCallCount == 1)
     await model.waitForHistoryPersistence()
 }
 
@@ -331,13 +560,13 @@ private final class TemporaryHistoryStore {
 
 @Test func collectorStreamsSplitAndInvalidUTF8AndSuppressesJSONStdout() async {
     let recorder = OutputRecorder()
-    let collector = ProcessOutputCollector(streamJSON: false) { recorder.append($0) }
+    let collector = ProcessOutputCollector(bufferStdout: false) { recorder.append($0) }
     await collector.receiveForTesting(Data([0xFF]), stream: .stdout)
     #expect(recorder.value == "�")
     await collector.finish(cancelled: true)
 
     let jsonRecorder = OutputRecorder()
-    let jsonCollector = ProcessOutputCollector(streamJSON: true) { jsonRecorder.append($0) }
+    let jsonCollector = ProcessOutputCollector(bufferStdout: true) { jsonRecorder.append($0) }
     await jsonCollector.receiveForTesting(Data("{\"formulae\":[]}".utf8), stream: .stdout)
     await jsonCollector.receiveForTesting(Data("notice".utf8), stream: .stderr)
     await jsonCollector.receiveForTesting(Data([0xE2]), stream: .stderr)
@@ -365,7 +594,7 @@ struct UTF8SplitCase: Sendable {
     UTF8SplitCase(name: "four-byte split 3", first: [0xF0, 0x9F, 0x8C], second: [0x8A], expected: "🌊")
 ]) func collectorHandlesEveryUTF8ChunkBoundary(_ testCase: UTF8SplitCase) async {
     let recorder = OutputRecorder()
-    let collector = ProcessOutputCollector(streamJSON: false) { recorder.append($0) }
+    let collector = ProcessOutputCollector(bufferStdout: false) { recorder.append($0) }
     await collector.receiveForTesting(Data(testCase.first), stream: .stdout)
     await collector.receiveForTesting(Data(testCase.second), stream: .stdout)
     await collector.finish(cancelled: true)
@@ -383,7 +612,7 @@ struct UTF8SplitCase: Sendable {
     }
     let result = try await client.execute(executableURL: URL(fileURLWithPath: "/bin/sh"),
                                          arguments: ["-c", "sleep 30 & child=$!; printf '%s' \"$child\"; exit 0"],
-                                         streamJSON: false, command: "test pipe timeout", drainTimeout: 0.1,
+                                         bufferStdout: false, command: "test pipe timeout", drainTimeout: 0.1,
                                          output: { childOutput.append($0) })
     #expect(result.exitCode == 0)
     childPID = Int32(childOutput.value.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -393,7 +622,7 @@ struct UTF8SplitCase: Sendable {
     let command = Task {
         try await client.execute(executableURL: URL(fileURLWithPath: "/bin/sh"),
                                  arguments: ["-c", "trap '' TERM; printf started; exec sleep 30"],
-                                 streamJSON: false, command: "test process cancellation", output: { signal.append($0) })
+                                 bufferStdout: false, command: "test process cancellation", output: { signal.append($0) })
     }
     #expect(await signal.waitForContains("started"))
     command.cancel()

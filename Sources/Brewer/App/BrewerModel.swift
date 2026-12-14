@@ -1,23 +1,36 @@
 import Foundation
 import Observation
 
+private extension String { var nonEmpty: String? { isEmpty ? nil : self } }
+
 public struct QueuedOperation: Identifiable, Sendable, Equatable {
     public let id: UUID
     public let title: String
     public let package: OutdatedPackage?
+    public let packageID: String?
 }
 
 public struct PackageFailure: Identifiable, Sendable {
+    public enum Source: Sendable, Equatable { case upgrade, packageMutation }
     public var id: String { packageID }
     public let packageID: String
     public let failure: BrewFailure
     public let historyEntryID: UUID
+    public let source: Source
+
+    public init(packageID: String, failure: BrewFailure, historyEntryID: UUID, source: Source = .upgrade) {
+        self.packageID = packageID; self.failure = failure; self.historyEntryID = historyEntryID; self.source = source
+    }
 }
 
 @MainActor @Observable
 public final class BrewerModel {
     public let client: any BrewClient
     public private(set) var packages: [OutdatedPackage] = []
+    public private(set) var installedPackages: [InstalledPackage] = []
+    public private(set) var searchResults: [PackageSearchResult] = []
+    public private(set) var selectedSearchPackage: PackageReference?
+    public private(set) var searchDetail: InstalledPackage?
     public private(set) var log = ""
     public private(set) var lastChecked: Date?
     public private(set) var running: QueuedOperation?
@@ -30,6 +43,12 @@ public final class BrewerModel {
     @ObservationIgnored private var actions: [UUID: @MainActor () async -> Void] = [:]
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var activeAction: Task<Void, Never>?
+    @ObservationIgnored private var installedTask: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var infoTask: Task<Void, Never>?
+    @ObservationIgnored private var installedRequestID: UUID?
+    @ObservationIgnored private var searchRequestID: UUID?
+    @ObservationIgnored private var infoRequestID: UUID?
     @ObservationIgnored private var pollingTask: Task<Void, Never>?
     @ObservationIgnored private let logSink: LogSink
     @ObservationIgnored private let historyRepository: HistoryRepository
@@ -57,7 +76,7 @@ public final class BrewerModel {
     }
 
     public var busyPackageIDs: Set<String> {
-        Set(waiting.compactMap { $0.package?.id } + (running?.package.map { [$0.id] } ?? []))
+        Set(waiting.compactMap(\.packageID) + (running?.packageID.map { [$0] } ?? []))
     }
 
     public func refresh() {
@@ -78,6 +97,116 @@ public final class BrewerModel {
         enqueue(title: "Upgrading \(package.name)", package: package) {
             guard await self.performUpgrade(package), !Task.isCancelled else { return }
             await self.refreshOutdatedNow()
+            await self.refreshInstalledNow()
+        }
+    }
+
+    public func loadInstalled() {
+        installedTask?.cancel()
+        let requestID = UUID()
+        installedRequestID = requestID
+        installedTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let values = try await self.client.installed { _ in }
+                guard !Task.isCancelled, self.installedRequestID == requestID else { return }
+                self.installedPackages = values
+            } catch is CancellationError { }
+            catch {
+                guard !Task.isCancelled, self.installedRequestID == requestID else { return }
+                self.appendToLog("\n\(error.localizedDescription)\n")
+            }
+        }
+    }
+
+    public func searchPackages(_ query: String) {
+        let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchTask?.cancel()
+        searchResults = []
+        selectedSearchPackage = nil
+        searchDetail = nil
+        infoTask?.cancel()
+        infoRequestID = nil
+        guard !value.isEmpty else { return }
+        let requestID = UUID()
+        searchRequestID = requestID
+        searchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var results: [PackageSearchResult] = []
+            var errors: [Error] = []
+            do { results += try await self.client.search(.formula, query: value) { _ in } }
+            catch is CancellationError { return }
+            catch { errors.append(error) }
+            do { results += try await self.client.search(.cask, query: value) { _ in } }
+            catch is CancellationError { return }
+            catch { errors.append(error) }
+            guard !Task.isCancelled, self.searchRequestID == requestID else { return }
+            if results.isEmpty, errors.count == 2 { self.appendToLog("\n\(errors[0].localizedDescription)\n") }
+            self.searchResults = results
+        }
+    }
+
+    public func selectSearchResult(_ reference: PackageReference) {
+        selectedSearchPackage = reference
+        searchDetail = nil
+        infoTask?.cancel()
+        let requestID = UUID()
+        infoRequestID = requestID
+        infoTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let detail = try await self.client.info(reference) { _ in }
+                guard !Task.isCancelled, self.infoRequestID == requestID, self.selectedSearchPackage == reference else { return }
+                self.searchDetail = detail
+            } catch is CancellationError { }
+            catch {
+                guard !Task.isCancelled, self.infoRequestID == requestID else { return }
+                self.appendToLog("\n\(error.localizedDescription)\n")
+            }
+        }
+    }
+
+    public func install(_ reference: PackageReference) { packageAction(reference, operation: { .install($0) }, historyOperation: .install) }
+    public func uninstall(_ reference: PackageReference) {
+        packageAction(reference, operation: { .uninstall($0) }, historyOperation: .uninstall,
+                      oldVersion: installedPackages.first(where: { $0.id == reference.id })?.version.nonEmpty)
+    }
+    public func setPinned(_ package: InstalledPackage, pinned: Bool) {
+        guard package.reference.kind == .formula else { return }
+        packageAction(package.reference, operation: { pinned ? .pin($0.name) : .unpin($0.name) }, historyOperation: pinned ? .pin : .unpin,
+                      oldVersion: package.version.nonEmpty, newVersion: package.version.nonEmpty)
+    }
+
+    private func packageAction(_ reference: PackageReference, operation: (PackageReference) -> BrewOperation,
+                               historyOperation: UpgradeHistoryEntry.Operation, oldVersion: String? = nil, newVersion: String? = nil) {
+        guard !busyPackageIDs.contains(reference.id) else { return }
+        let command = operation(reference)
+        enqueue(title: command.command, packageID: reference.id) {
+            let started = Date(), id = UUID(), capture = UpgradeOutputCapture()
+            var result: UpgradeHistoryEntry.Result = .succeeded
+            var code: Int32? = 0
+            do { _ = try await self.client.run(command) { [sink = self.logSink] text in capture.append(text); sink.receive(text) } }
+            catch is CancellationError { result = .cancelled; code = nil }
+            catch {
+                result = .failed
+                let value: BrewFailure
+                if case BrewClientError.failed(let failure) = error { value = failure }
+                else { value = BrewFailure(exitCode: -1, stderr: error.localizedDescription, command: command.command) }
+                code = value.exitCode
+                self.failures[reference.id] = PackageFailure(packageID: reference.id, failure: value, historyEntryID: id, source: .packageMutation)
+                self.appendToLog("\n\(error.localizedDescription)\n")
+            }
+            var afterVersion = result == .succeeded ? newVersion : nil
+            if result == .succeeded {
+                self.failures[reference.id] = nil
+                await self.refreshOutdatedNow()
+                let refreshed = await self.refreshInstalledNow()
+                if historyOperation == .install { afterVersion = refreshed?.first(where: { $0.id == reference.id })?.version.nonEmpty }
+            }
+            let entry = UpgradeHistoryEntry(id: id, packageName: reference.name, kind: reference.kind == .cask ? .cask : .formula,
+                operation: historyOperation, startedAt: started, endedAt: .now, result: result, exitCode: code,
+                command: command.command, oldVersion: oldVersion, newVersion: afterVersion, output: capture.value)
+            self.insertHistory(entry)
         }
     }
 
@@ -91,6 +220,7 @@ public final class BrewerModel {
         }
         enqueue(title: "Refreshing outdated list") {
             await self.refreshOutdatedNow()
+            await self.refreshInstalledNow()
         }
     }
 
@@ -144,9 +274,15 @@ public final class BrewerModel {
 
     func waitForHistoryPersistence() async { await historyIOTail?.value }
 
-    private func enqueue(title: String, package: OutdatedPackage? = nil,
+    func waitForReadTasks() async {
+        await installedTask?.value
+        await searchTask?.value
+        await infoTask?.value
+    }
+
+    private func enqueue(title: String, package: OutdatedPackage? = nil, packageID: String? = nil,
                          action: @escaping @MainActor () async -> Void) {
-        let item = QueuedOperation(id: UUID(), title: title, package: package)
+        let item = QueuedOperation(id: UUID(), title: title, package: package, packageID: packageID ?? package?.id)
         actions[item.id] = action
         waiting.append(item)
         startWorkerIfNeeded()
@@ -218,17 +354,19 @@ public final class BrewerModel {
         let entry = UpgradeHistoryEntry(id: entryID, packageName: package.name, kind: package.kind, startedAt: startedAt,
                                         endedAt: .now, result: outcome, exitCode: exitCode,
                                         command: BrewOperation.upgrade(package).command,
-                                        oldVersion: package.installedVersions.joined(separator: ", "),
+                                        oldVersion: package.installedVersions.isEmpty ? nil : package.installedVersions.joined(separator: ", "),
                                         newVersion: outcome == .succeeded ? package.currentVersion : nil,
                                         output: capture.value)
+        insertHistory(entry)
+        return outcome == .succeeded
+    }
+
+    private func insertHistory(_ entry: UpgradeHistoryEntry) {
         let cutoff = HistoryStore.cutoff()
         history.removeAll { $0.endedAt < cutoff }
-        if let selectedHistoryID, !history.contains(where: { $0.id == selectedHistoryID }) {
-            self.selectedHistoryID = nil
-        }
+        if let selectedHistoryID, !history.contains(where: { $0.id == selectedHistoryID }) { self.selectedHistoryID = nil }
         history.insert(entry, at: 0)
         enqueueHistoryIO { await $0.save(entry) }
-        return outcome == .succeeded
     }
 
     private func refreshOutdatedNow() async {
@@ -237,11 +375,27 @@ public final class BrewerModel {
             packages = result
             lastChecked = .now
             let activeIDs = Set(result.map(\.id))
-            failures = failures.filter { activeIDs.contains($0.key) }
+            failures = failures.filter { $0.value.source != .upgrade || activeIDs.contains($0.key) }
         } catch is CancellationError {
             appendToLog("\nRefresh cancelled.\n")
         } catch {
             appendToLog("\n\(error.localizedDescription)\n")
+        }
+    }
+
+    @discardableResult
+    private func refreshInstalledNow() async -> [InstalledPackage]? {
+        installedTask?.cancel()
+        installedTask = nil
+        installedRequestID = UUID()
+        do {
+            let result = try await client.installed { _ in }
+            installedPackages = result
+            return result
+        } catch is CancellationError { return nil }
+        catch {
+            appendToLog("\n\(error.localizedDescription)\n")
+            return nil
         }
     }
 

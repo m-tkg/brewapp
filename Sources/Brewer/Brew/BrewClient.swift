@@ -5,18 +5,137 @@ public enum BrewOperation: Sendable {
     case update
     case outdated
     case upgrade(OutdatedPackage)
+    case install(PackageReference), uninstall(PackageReference), pin(String), unpin(String)
+    case installed, search(PackageReference.Kind, String), info(PackageReference)
 
     var arguments: [String] {
         switch self {
         case .update: ["update"]
         case .outdated: ["outdated", "--json=v2"]
         case .upgrade(let package): ["upgrade"] + (package.kind == .cask ? ["--cask"] : []) + [package.name]
+        case .install(let package): ["install"] + package.kind.flag + [package.name]
+        case .uninstall(let package): ["uninstall"] + package.kind.flag + [package.name]
+        case .pin(let name): ["pin", name]
+        case .unpin(let name): ["unpin", name]
+        case .installed: ["info", "--json=v2", "--installed"]
+        case .search(let kind, let query): ["search", kind == .cask ? "--cask" : "--formula", "--", query]
+        case .info(let package): ["info", "--json=v2"] + package.kind.flag + [package.name]
         }
     }
 
     var command: String { "brew " + arguments.joined(separator: " ") }
     var package: OutdatedPackage? { if case .upgrade(let package) = self { package } else { nil } }
 }
+
+public struct PackageReference: Hashable, Sendable, Identifiable {
+    public enum Kind: String, Sendable, Hashable { case formula, cask
+        var flag: [String] { self == .cask ? ["--cask"] : [] }
+    }
+    public let name: String
+    public let kind: Kind
+    public var id: String { "\(kind.rawValue):\(name)" }
+    public init(name: String, kind: Kind) { self.name = name; self.kind = kind }
+}
+
+public struct InstalledPackage: Identifiable, Hashable, Sendable {
+    public let reference: PackageReference
+    public let fullName: String?
+    public let version: String
+    public let description: String
+    public let homepage: String
+    public let tap: String
+    public let pinned: Bool
+    public let outdated: Bool
+    public let installedOnRequest: Bool
+    public let dependencies: [String]
+    public var dependents: [String] = []
+    public var id: String { reference.id }
+
+    public init(reference: PackageReference, fullName: String? = nil, version: String, description: String, homepage: String,
+                tap: String, pinned: Bool, outdated: Bool, installedOnRequest: Bool, dependencies: [String],
+                dependents: [String] = []) {
+        self.reference = reference; self.fullName = fullName; self.version = version; self.description = description
+        self.homepage = homepage; self.tap = tap; self.pinned = pinned; self.outdated = outdated
+        self.installedOnRequest = installedOnRequest; self.dependencies = dependencies; self.dependents = dependents
+    }
+}
+
+public struct PackageSearchResult: Identifiable, Hashable, Sendable {
+    public let reference: PackageReference
+    public var id: String { reference.id }
+    public init(reference: PackageReference) { self.reference = reference }
+}
+
+public enum InstalledPackageParser {
+    public static func parse(_ data: Data) throws -> [InstalledPackage] {
+        let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+        let formulae = root["formulae"] as? [[String: Any]] ?? []
+        let casks = root["casks"] as? [[String: Any]] ?? []
+        var result: [InstalledPackage] = []
+        var dependencyAliases: [String: [String]] = [:]
+        for item in formulae {
+            let name = item["name"] as? String ?? item["full_name"] as? String ?? ""
+            let installs = item["installed"] as? [[String: Any]] ?? []
+            guard !name.isEmpty, let install = installs.last else { continue }
+            let runtimeDependencies = install["runtime_dependencies"] as? [[String: Any]] ?? []
+            let deps = runtimeDependencies.compactMap { $0["name"] as? String ?? $0["full_name"] as? String }
+            for dep in runtimeDependencies {
+                for key in [dep["name"] as? String, dep["full_name"] as? String].compactMap({ $0 }) {
+                    dependencyAliases[key, default: []].append(name)
+                }
+            }
+            let versions = item["versions"] as? [String: Any] ?? [:]
+            result.append(InstalledPackage(reference: .init(name: name, kind: .formula), fullName: item["full_name"] as? String, version: install["version"] as? String ?? "",
+                description: item["desc"] as? String ?? "", homepage: item["homepage"] as? String ?? "", tap: item["tap"] as? String ?? "",
+                pinned: item["pinned"] as? Bool ?? false, outdated: item["outdated"] as? Bool ?? false,
+                installedOnRequest: install["installed_on_request"] as? Bool ?? true, dependencies: deps))
+            _ = versions
+        }
+        for item in casks {
+            let name = item["token"] as? String ?? ""
+            guard !name.isEmpty else { continue }
+            result.append(InstalledPackage(reference: .init(name: name, kind: .cask), version: item["installed"] as? String ?? item["version"] as? String ?? "",
+                description: item["desc"] as? String ?? "", homepage: item["homepage"] as? String ?? "", tap: item["tap"] as? String ?? "",
+                pinned: item["pinned"] as? Bool ?? false, outdated: item["outdated"] as? Bool ?? false,
+                installedOnRequest: true, dependencies: []))
+        }
+        return result.map { package in
+            var copy = package
+            if package.reference.kind == .formula {
+                var aliases = Set([package.reference.name])
+                if let fullName = package.fullName { aliases.insert(fullName) }
+                copy.dependents = Set(aliases.flatMap { dependencyAliases[$0] ?? [] }).sorted()
+            }
+            return copy
+        }.sorted { $0.reference.name.localizedStandardCompare($1.reference.name) == .orderedAscending }
+    }
+
+    public static func parseSearch(_ text: String, kind: PackageReference.Kind) -> [PackageSearchResult] {
+        text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("==>") }
+            .map { PackageSearchResult(reference: .init(name: $0, kind: kind)) }
+    }
+
+    public static func parseInfo(_ data: Data, reference: PackageReference) throws -> InstalledPackage? {
+        let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+        let items = root[reference.kind == .formula ? "formulae" : "casks"] as? [[String: Any]] ?? []
+        guard let item = items.first else { return nil }
+        if reference.kind == .cask {
+            return InstalledPackage(reference: reference, fullName: item["full_token"] as? String, version: item["version"] as? String ?? "", description: item["desc"] as? String ?? "",
+                homepage: item["homepage"] as? String ?? "", tap: item["tap"] as? String ?? "", pinned: false, outdated: false,
+                installedOnRequest: true, dependencies: (item["depends_on"] as? [String: Any])?.keys.sorted() ?? [])
+        }
+        let versions = item["versions"] as? [String: Any] ?? [:]
+        let install = (item["installed"] as? [[String: Any]])?.last
+        let dependencies = (item["dependencies"] as? [String]) ?? []
+        return InstalledPackage(reference: reference, fullName: item["full_name"] as? String, version: install?["version"] as? String ?? versions["stable"] as? String ?? "",
+            description: item["desc"] as? String ?? "", homepage: item["homepage"] as? String ?? "", tap: item["tap"] as? String ?? "",
+            pinned: item["pinned"] as? Bool ?? false, outdated: false, installedOnRequest: install?["installed_on_request"] as? Bool ?? true,
+            dependencies: (install?["runtime_dependencies"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String ?? $0["full_name"] as? String }.ifEmpty(dependencies))
+    }
+}
+
+private extension Array where Element == String { func ifEmpty(_ fallback: [String]) -> [String] { isEmpty ? fallback : self } }
 
 public struct BrewFailure: Error, LocalizedError, Sendable, Equatable {
     public let exitCode: Int32
@@ -50,10 +169,25 @@ public enum BrewClientError: Error, LocalizedError, Sendable {
 
 public protocol BrewClient: Sendable {
     func run(_ operation: BrewOperation, output: @escaping @Sendable (String) -> Void) async throws -> [OutdatedPackage]
+    func installed(output: @escaping @Sendable (String) -> Void) async throws -> [InstalledPackage]
+    func search(_ kind: PackageReference.Kind, query: String, output: @escaping @Sendable (String) -> Void) async throws -> [PackageSearchResult]
+    func info(_ reference: PackageReference, output: @escaping @Sendable (String) -> Void) async throws -> InstalledPackage?
+}
+
+public extension BrewClient {
+    func installed(output: @escaping @Sendable (String) -> Void) async throws -> [InstalledPackage] { [] }
+    func search(_ kind: PackageReference.Kind, query: String, output: @escaping @Sendable (String) -> Void) async throws -> [PackageSearchResult] { [] }
+    func info(_ reference: PackageReference, output: @escaping @Sendable (String) -> Void) async throws -> InstalledPackage? { nil }
 }
 
 public struct ProcessBrewClient: BrewClient {
     public init() {}
+
+    private var brewEnvironment: [String: String] {
+        ProcessInfo.processInfo.environment.merging([
+            "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1", "NONINTERACTIVE": "1"
+        ]) { _, new in new }
+    }
 
     private var brewURL: URL? {
         ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
@@ -61,21 +195,48 @@ public struct ProcessBrewClient: BrewClient {
             .first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
+    static func isNoSearchResults(_ error: Error) -> Bool {
+        guard case BrewClientError.failed(let failure) = error else { return false }
+        return failure.exitCode == 1 && failure.stderr.localizedCaseInsensitiveContains("No formulae or casks found")
+    }
+
     public func run(_ operation: BrewOperation, output: @escaping @Sendable (String) -> Void) async throws -> [OutdatedPackage] {
         guard let brewURL else { throw BrewClientError.unavailable }
-        let environment = ProcessInfo.processInfo.environment.merging([
-            "HOMEBREW_NO_AUTO_UPDATE": "1",
-            "HOMEBREW_NO_ENV_HINTS": "1",
-            "NONINTERACTIVE": "1"
-        ]) { _, new in new }
         let result = try await execute(executableURL: brewURL, arguments: operation.arguments,
-                                       streamJSON: operation.arguments.first == "outdated",
-                                       command: operation.command, environment: environment, output: output)
+                                       bufferStdout: ["outdated", "info"].contains(operation.arguments.first ?? ""),
+                                       command: operation.command, environment: brewEnvironment, output: output)
         if operation.arguments.first == "outdated" { return try BrewOutputParser.parseOutdated(result.stdout) }
         return []
     }
 
-    func execute(executableURL: URL, arguments: [String], streamJSON: Bool, command: String,
+    public func installed(output: @escaping @Sendable (String) -> Void) async throws -> [InstalledPackage] {
+        guard let brewURL else { throw BrewClientError.unavailable }
+        let result = try await execute(executableURL: brewURL, arguments: BrewOperation.installed.arguments, bufferStdout: true,
+                                       command: BrewOperation.installed.command, environment: brewEnvironment, output: output)
+        return try await Task.detached(priority: .userInitiated) { try InstalledPackageParser.parse(result.stdout) }.value
+    }
+
+    public func search(_ kind: PackageReference.Kind, query: String, output: @escaping @Sendable (String) -> Void) async throws -> [PackageSearchResult] {
+        guard let brewURL else { throw BrewClientError.unavailable }
+        let args = BrewOperation.search(kind, query).arguments
+        do {
+            let result = try await execute(executableURL: brewURL, arguments: args, bufferStdout: true,
+                                           command: "brew " + args.joined(separator: " "), environment: brewEnvironment, output: output)
+            return InstalledPackageParser.parseSearch(String(decoding: result.stdout, as: UTF8.self), kind: kind)
+        } catch where Self.isNoSearchResults(error) {
+            return []
+        }
+    }
+
+    public func info(_ reference: PackageReference, output: @escaping @Sendable (String) -> Void) async throws -> InstalledPackage? {
+        guard let brewURL else { throw BrewClientError.unavailable }
+        let op = BrewOperation.info(reference)
+        let result = try await execute(executableURL: brewURL, arguments: op.arguments, bufferStdout: true,
+                                       command: op.command, environment: brewEnvironment, output: output)
+        return try await Task.detached(priority: .userInitiated) { try InstalledPackageParser.parseInfo(result.stdout, reference: reference) }.value
+    }
+
+    func execute(executableURL: URL, arguments: [String], bufferStdout: Bool, command: String,
                  environment: [String: String] = ProcessInfo.processInfo.environment,
                  drainTimeout: TimeInterval = 2.5,
                  output: @escaping @Sendable (String) -> Void) async throws -> ProcessResult {
@@ -88,7 +249,7 @@ public struct ProcessBrewClient: BrewClient {
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
-        let collector = ProcessOutputCollector(streamJSON: streamJSON, drainTimeout: drainTimeout, output: output)
+        let collector = ProcessOutputCollector(bufferStdout: bufferStdout, drainTimeout: drainTimeout, output: output)
         collector.attach(stdoutPipe.fileHandleForReading, stream: .stdout)
         collector.attach(stderrPipe.fileHandleForReading, stream: .stderr)
         let waiter = ProcessWaiter(process: process)
@@ -200,7 +361,7 @@ final class ProcessWaiter: @unchecked Sendable {
 final class ProcessOutputCollector: @unchecked Sendable {
     enum Stream: Hashable { case stdout, stderr }
     private let queue = DispatchQueue(label: "io.github.m-tkg.Brewer.process-output")
-    private let streamJSON: Bool
+    private let bufferStdout: Bool
     private let output: @Sendable (String) -> Void
     private let drainTimeout: TimeInterval
     private var stdoutBytes = Data()
@@ -214,8 +375,8 @@ final class ProcessOutputCollector: @unchecked Sendable {
     private var handles: [Stream: FileHandle] = [:]
     private var sources: [Stream: DispatchSourceRead] = [:]
 
-    init(streamJSON: Bool, drainTimeout: TimeInterval = 2.5, output: @escaping @Sendable (String) -> Void) {
-        self.streamJSON = streamJSON
+    init(bufferStdout: Bool, drainTimeout: TimeInterval = 2.5, output: @escaping @Sendable (String) -> Void) {
+        self.bufferStdout = bufferStdout
         self.drainTimeout = drainTimeout
         self.output = output
     }
@@ -267,7 +428,7 @@ final class ProcessOutputCollector: @unchecked Sendable {
     private func consume(_ bytes: Data, stream: Stream) {
         switch stream {
         case .stdout:
-            if streamJSON { stdoutBytes.append(bytes) }
+            if bufferStdout { stdoutBytes.append(bytes) }
             else { stdoutPending.append(bytes); emitPending(stream: .stdout) }
         case .stderr:
             stderrBytes.append(bytes)
@@ -368,7 +529,7 @@ final class ProcessOutputCollector: @unchecked Sendable {
     }
 
     private func flushPending() {
-        if streamJSON {
+        if bufferStdout {
             if !stderrPending.isEmpty { output(String(decoding: stderrPending, as: UTF8.self)) }
             stderrPending.removeAll()
         } else {
@@ -392,15 +553,64 @@ final class ProcessOutputCollector: @unchecked Sendable {
 
 public actor MockBrewClient: BrewClient {
     public var packages: [OutdatedPackage]
+    public var installedPackages: [InstalledPackage]
     public private(set) var calls: [BrewOperationRecord] = []
+    public private(set) var installedCallCount = 0
+    public private(set) var searchCalls: [(PackageReference.Kind, String)] = []
+    public private(set) var infoCalls: [PackageReference] = []
+    public var searchResults: [PackageReference.Kind: [PackageSearchResult]]
+    public var infoResults: [String: InstalledPackage]
     private var failure: BrewFailure?
     private var unexpectedFailure: String?
     private var callWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var infoCallWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private var gates: [String: MockOperationGate] = [:]
+    private var infoGates: [String: MockOperationGate] = [:]
+    private var searchFailures: [PackageReference.Kind: BrewFailure] = [:]
 
-    public init(packages: [OutdatedPackage] = [], failure: BrewFailure? = nil) {
+    public init(packages: [OutdatedPackage] = [], installedPackages: [InstalledPackage] = [],
+                searchResults: [PackageReference.Kind: [PackageSearchResult]] = [:],
+                infoResults: [String: InstalledPackage] = [:], failure: BrewFailure? = nil) {
         self.packages = packages
+        self.installedPackages = installedPackages
+        self.searchResults = searchResults
+        self.infoResults = infoResults
         self.failure = failure
+    }
+
+    public func installed(output: @escaping @Sendable (String) -> Void) async throws -> [InstalledPackage] {
+        installedCallCount += 1
+        return installedPackages
+    }
+
+    public func search(_ kind: PackageReference.Kind, query: String, output: @escaping @Sendable (String) -> Void) async throws -> [PackageSearchResult] {
+        searchCalls.append((kind, query))
+        if let failure = searchFailures[kind] { throw BrewClientError.failed(failure) }
+        return searchResults[kind] ?? []
+    }
+
+    public func info(_ reference: PackageReference, output: @escaping @Sendable (String) -> Void) async throws -> InstalledPackage? {
+        infoCalls.append(reference)
+        let ready = infoCallWaiters.filter { infoCalls.count >= $0.0 }
+        infoCallWaiters.removeAll { infoCalls.count >= $0.0 }
+        ready.forEach { $0.1.resume() }
+        if let gate = infoGates[reference.id] { try await gate.wait() }
+        return infoResults[reference.id]
+    }
+
+    public func setSearchFailure(_ failure: BrewFailure?, kind: PackageReference.Kind) {
+        searchFailures[kind] = failure
+    }
+
+    public func setInstalledPackages(_ packages: [InstalledPackage]) { installedPackages = packages }
+    public func pauseInfo(_ reference: PackageReference) { infoGates[reference.id] = MockOperationGate() }
+    public func resumeInfo(_ reference: PackageReference) async { await infoGates[reference.id]?.release(); infoGates[reference.id] = nil }
+
+    public func searchCallValues() -> [(PackageReference.Kind, String)] { searchCalls }
+    public func infoCallValues() -> [PackageReference] { infoCalls }
+    public func waitForInfoCallCount(_ count: Int) async {
+        if infoCalls.count >= count { return }
+        await withCheckedContinuation { infoCallWaiters.append((count, $0)) }
     }
 
     public func run(_ operation: BrewOperation, output: @escaping @Sendable (String) -> Void) async throws -> [OutdatedPackage] {

@@ -6,6 +6,15 @@ struct MainWindow: View {
     @Namespace private var logEnd
     @State private var historySearch = ""
     @State private var confirmDeleteAll = false
+    @State private var installedKind: PackageReference.Kind = .formula
+    @State private var installedSearch = ""
+    @State private var directOnly = false
+    @State private var selectedInstalledID: String?
+    @State private var searchText = ""
+    @State private var selectedSearchID: String?
+    @State private var uninstallTarget: InstalledPackage?
+    @State private var historyOperation: UpgradeHistoryEntry.Operation?
+    @State private var searchDebounceTask: Task<Void, Never>?
 
     var body: some View {
         NavigationSplitView {
@@ -19,6 +28,8 @@ struct MainWindow: View {
                 Text(model.selection).font(.title2.bold())
                 if model.selection == "Activity" { activityLog }
                 else if model.selection == "History" { historyView }
+                else if model.selection == "Installed" { installedView }
+                else if model.selection == "Search" { searchView }
                 else { ContentUnavailableView("Coming in a later milestone", systemImage: "hourglass") }
             }
             .padding()
@@ -26,13 +37,116 @@ struct MainWindow: View {
         .confirmationDialog("Delete all history?", isPresented: $confirmDeleteAll, titleVisibility: .visible) {
             Button("Delete All", role: .destructive) { model.deleteAllHistory() }
         } message: { Text("This permanently deletes every saved upgrade record.") }
+        .confirmationDialog(uninstallTitle, isPresented: Binding(get: { uninstallTarget != nil }, set: { if !$0 { uninstallTarget = nil } }), titleVisibility: .visible) {
+            Button("Uninstall", role: .destructive) { if let target = uninstallTarget { model.uninstall(target.reference) }; uninstallTarget = nil }
+            Button("Cancel", role: .cancel) { uninstallTarget = nil }
+        } message: { Text(uninstallMessage) }
+        .onChange(of: model.selection, initial: true) { _, value in if value == "Installed" || value == "Search" { model.loadInstalled() } }
     }
+
+    private var uninstallTitle: String { "Uninstall \(uninstallTarget?.reference.name ?? "package")?" }
+    private var uninstallMessage: String {
+        guard let target = uninstallTarget else { return "This removes the package from Homebrew." }
+        return target.dependents.isEmpty ? "This removes the package from Homebrew." : "Other installed formulae depend on this package: \(target.dependents.joined(separator: ", ")). Homebrew may refuse the operation."
+    }
+
+    private var installedView: some View {
+        HSplitView {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("Kind", selection: $installedKind) { Text("Formulae").tag(PackageReference.Kind.formula); Text("Casks").tag(PackageReference.Kind.cask) }.pickerStyle(.segmented)
+                TextField("Filter name or description", text: $installedSearch).textFieldStyle(.roundedBorder)
+                Toggle("Directly installed only", isOn: $directOnly)
+                List(selection: $selectedInstalledID) {
+                    ForEach(filteredInstalled) { item in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack { Text(item.reference.name).fontWeight(.medium); if item.pinned { Text("Pinned").foregroundStyle(.orange) }; if item.outdated { Text("Outdated").foregroundStyle(.red) }; if !item.installedOnRequest { Text("Dependency").foregroundStyle(.secondary) } }
+                            Text("\(item.version) · \(item.description)").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }.tag(item.id)
+                    }
+                }
+            }.frame(minWidth: 280)
+            if let item = filteredInstalled.first(where: { $0.id == selectedInstalledID }) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                    Text(item.reference.name).font(.title3.bold())
+                    Text(item.description).foregroundStyle(.secondary)
+                    if let url = URL(string: item.homepage), !item.homepage.isEmpty { Link(item.homepage, destination: url) }
+                    Text("Version: \(item.version)"); Text("Tap: \(item.tap.isEmpty ? "—" : item.tap)")
+                    Text("Dependencies: \(item.dependencies.isEmpty ? "—" : item.dependencies.joined(separator: ", "))")
+                    Text("Required by: \(item.dependents.isEmpty ? "—" : item.dependents.joined(separator: ", "))")
+                    if let failure = model.failures[item.id] { PackageOperationFailureView(failure: failure.failure).id(failure.historyEntryID) }
+                    HStack { Button("Uninstall", role: .destructive) { uninstallTarget = item }; if item.reference.kind == .formula { Button(item.pinned ? "Unpin" : "Pin") { model.setPinned(item, pinned: !item.pinned) } } }
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                }.frame(minWidth: 300)
+            } else { ContentUnavailableView("Select a package", systemImage: "shippingbox").frame(minWidth: 300) }
+        }
+    }
+
+    private var filteredInstalled: [InstalledPackage] {
+        model.installedPackages.filter { item in
+            item.reference.kind == installedKind && (!directOnly || item.installedOnRequest) &&
+            (installedSearch.isEmpty || item.reference.name.localizedCaseInsensitiveContains(installedSearch) || item.description.localizedCaseInsensitiveContains(installedSearch))
+        }
+    }
+
+    private var searchView: some View {
+        HSplitView {
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Search Homebrew packages", text: $searchText).textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        searchDebounceTask?.cancel()
+                        searchDebounceTask = nil
+                        selectedSearchID = nil
+                        model.searchPackages(searchText)
+                    }
+                    .onChange(of: searchText) { _, value in
+                        searchDebounceTask?.cancel()
+                        selectedSearchID = nil
+                        searchDebounceTask = Task { @MainActor in
+                            do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
+                            guard searchText == value else { return }
+                            model.searchPackages(value)
+                            searchDebounceTask = nil
+                        }
+                    }
+                List(model.searchResults, selection: $selectedSearchID) { result in
+                    HStack { Text(result.reference.name); Text(result.reference.kind.rawValue.capitalized).font(.caption).foregroundStyle(.secondary); if model.installedPackages.contains(where: { $0.id == result.id }) { Text("Installed").font(.caption).foregroundStyle(.green) } }.tag(result.id)
+                }
+                .onChange(of: selectedSearchID) { _, value in
+                    if let result = model.searchResults.first(where: { $0.id == value }) { model.selectSearchResult(result.reference) }
+                }
+            }.frame(minWidth: 260)
+            VStack(alignment: .leading, spacing: 10) {
+                Text(selectedSearch?.name ?? "Select a result").font(.title3.bold())
+                Text(selectedSearch?.kind.rawValue.capitalized ?? "")
+                if let detail = model.searchDetail, detail.reference == selectedSearch {
+                    Text(detail.description).foregroundStyle(.secondary)
+                    Text("Version: \(detail.version)")
+                    if let url = URL(string: detail.homepage), !detail.homepage.isEmpty { Link(detail.homepage, destination: url) }
+                    Text("Dependencies: \(detail.dependencies.joined(separator: ", "))")
+                }
+                if let selectedSearch, let failure = model.failures[selectedSearch.id] { PackageOperationFailureView(failure: failure.failure).id(failure.historyEntryID) }
+                if let selectedSearch, model.installedPackages.contains(where: { $0.id == selectedSearch.id }) {
+                    Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                } else if let selectedSearch { Button("Install") { model.install(selectedSearch) } }
+                Spacer()
+            }.padding().frame(minWidth: 260, alignment: .topLeading)
+        }
+    }
+
+    private var selectedSearch: PackageReference? { model.searchResults.first(where: { $0.id == selectedSearchID })?.reference }
 
     private var historyView: some View {
         HSplitView {
             VStack(spacing: 8) {
                 HStack {
                     TextField("Filter packages", text: $historySearch).textFieldStyle(.roundedBorder)
+                    Picker("Operation", selection: $historyOperation) {
+                        Text("All operations").tag(Optional<UpgradeHistoryEntry.Operation>.none)
+                        ForEach([UpgradeHistoryEntry.Operation.upgrade, .install, .uninstall, .pin, .unpin], id: \.rawValue) { operation in Text(operation.rawValue.capitalized).tag(Optional(operation)) }
+                    }.frame(width: 150)
                     Button("Delete All", role: .destructive) { confirmDeleteAll = true }
                         .disabled(model.history.isEmpty)
                 }
@@ -42,7 +156,8 @@ struct MainWindow: View {
                             Image(systemName: resultSymbol(entry.result)).foregroundStyle(resultColor(entry.result))
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(entry.packageName).fontWeight(.medium)
-                                Text("\(entry.oldVersion) → \(entry.newVersion ?? "—")").font(.caption).foregroundStyle(.secondary)
+                                Text(entry.operation.rawValue.capitalized).font(.caption).foregroundStyle(.secondary)
+                                Text("\(entry.oldVersion ?? "—") → \(entry.newVersion ?? "—")").font(.caption).foregroundStyle(.secondary)
                                 Text(entry.startedAt, format: .dateTime.month().day().hour().minute()).font(.caption2).foregroundStyle(.secondary)
                             }
                         }
@@ -64,8 +179,7 @@ struct MainWindow: View {
     }
 
     private var filteredHistory: [UpgradeHistoryEntry] {
-        guard !historySearch.isEmpty else { return model.history }
-        return model.history.filter { $0.packageName.localizedCaseInsensitiveContains(historySearch) }
+        model.history.filter { (historySearch.isEmpty || $0.packageName.localizedCaseInsensitiveContains(historySearch)) && (historyOperation == nil || $0.operation == historyOperation) }
     }
 
     private func resultSymbol(_ result: UpgradeHistoryEntry.Result) -> String {
@@ -90,6 +204,27 @@ struct MainWindow: View {
     }
 }
 
+private struct PackageOperationFailureView: View {
+    let failure: BrewFailure
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(failure.errorDescription ?? "Operation failed").fontWeight(.semibold).foregroundStyle(.red)
+            if failure.suggestsTerminal { Text("Run this command in Terminal.").fontWeight(.medium) }
+            if !failure.stderr.isEmpty { Text(failure.stderr).font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(6) }
+            Button(copied ? "Copied" : "Copy command") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(failure.command, forType: .string)
+                copied = true
+            }
+        }
+        .padding(8)
+        .background(.red.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
 private struct HistoryDetailView: View {
     let entry: UpgradeHistoryEntry
     let delete: () -> Void
@@ -105,7 +240,8 @@ private struct HistoryDetailView: View {
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
                 metadataRow("Result", entry.result.rawValue.capitalized)
                 metadataRow("Kind", entry.kind.rawValue.capitalized)
-                metadataRow("Version", "\(entry.oldVersion) → \(entry.newVersion ?? "—")")
+                metadataRow("Operation", entry.operation.rawValue.capitalized)
+                metadataRow("Version", "\(entry.oldVersion ?? "—") → \(entry.newVersion ?? "—")")
                 metadataRow("Started", entry.startedAt.formatted(date: .abbreviated, time: .standard))
                 metadataRow("Finished", entry.endedAt.formatted(date: .abbreviated, time: .standard))
                 metadataRow("Exit code", entry.exitCode.map(String.init) ?? "—")
