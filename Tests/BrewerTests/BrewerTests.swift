@@ -5,6 +5,14 @@ import Testing
 
 private final class TestBundleToken {}
 
+private final class TemporaryHistoryStore {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("brewer-history-test-\(UUID().uuidString)", isDirectory: true)
+    lazy var store = HistoryStore(directory: directory)
+
+    func cleanup() { try? FileManager.default.removeItem(at: directory) }
+}
+
 @Test func parsesAllFormulaAndCaskFieldsAndRejectsInvalidJSON() throws {
     let bundle = Bundle(for: TestBundleToken.self)
     let url = try #require(bundle.url(forResource: "outdated", withExtension: "json"))
@@ -35,6 +43,61 @@ private final class TestBundleToken {}
     #expect(decoded.kind == .cask)
 }
 
+@Test func historyStoreRoundTripsSortsPrunesSkipsCorruptionAndTruncatesUTF8() throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let directory = temporary.directory
+    let store = temporary.store
+    let now = Date()
+    func entry(_ name: String, _ start: TimeInterval, _ end: TimeInterval? = nil, _ output: String = "ok") -> UpgradeHistoryEntry {
+        UpgradeHistoryEntry(packageName: name, kind: .formula, startedAt: now.addingTimeInterval(start),
+                            endedAt: now.addingTimeInterval(end ?? start), result: .succeeded, exitCode: 0,
+                            command: "brew upgrade \(name)", oldVersion: "1", newVersion: "2", output: output)
+    }
+    let older = entry("older", -30)
+    let newer = entry("newer", -10)
+    try store.save(older, retentionDays: 90, now: now)
+    try store.save(newer, retentionDays: 90, now: now)
+    try Data("{bad".utf8).write(to: directory.appendingPathComponent("broken.json"))
+    #expect(store.load(retentionDays: 90, now: now) == [newer, older])
+
+    let longText = String(repeating: "🌊", count: HistoryStore.maxOutputBytes)
+    let bounded = entry("large", 0, nil, longText)
+    #expect(bounded.output.utf8.count <= HistoryStore.maxOutputBytes)
+    #expect(bounded.output.hasPrefix("…(truncated)"))
+    #expect(!bounded.output.contains("\u{FFFD}"))
+    #expect(bounded.output.dropFirst("…(truncated)".count).allSatisfy { $0 == "🌊" })
+}
+
+@Test func historyStorePrunesExpiredFilesOnSaveAndLoad() throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let directory = temporary.directory
+    let store = temporary.store
+    let now = Date()
+    func entry(_ name: String, endedAt: Date, startedAt: Date) -> UpgradeHistoryEntry {
+        UpgradeHistoryEntry(packageName: name, kind: .formula, startedAt: startedAt, endedAt: endedAt,
+                            result: .succeeded, exitCode: 0, command: "brew upgrade \(name)",
+                            oldVersion: "1", newVersion: "2", output: "ok")
+    }
+    let oldDate = now.addingTimeInterval(-100 * 86_400)
+    let expiredBySave = entry("save-expired", endedAt: oldDate, startedAt: oldDate)
+    try store.save(expiredBySave, retentionDays: 365, now: now)
+    #expect(try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).count == 1)
+    let fresh = entry("fresh", endedAt: now, startedAt: now)
+    try store.save(fresh, retentionDays: 90, now: now)
+    let afterSave = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+    #expect(afterSave.count == 1)
+    #expect(try JSONDecoder().decode(UpgradeHistoryEntry.self, from: Data(contentsOf: afterSave[0])) == fresh)
+
+    let expiredByLoad = entry("load-expired", endedAt: oldDate, startedAt: now)
+    try JSONEncoder().encode(expiredByLoad).write(to: directory.appendingPathComponent("expired-load.json"))
+    #expect(store.load(retentionDays: 90, now: now) == [fresh])
+    let afterLoad = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+    #expect(afterLoad.count == 1)
+    #expect(afterLoad[0].lastPathComponent != "expired-load.json")
+}
+
 @Test func brewFailureRetainsTerminalHintAndCommand() {
     let failure = BrewFailure(exitCode: 1, stderr: "sudo: a password is required", command: "brew upgrade --cask demo")
     #expect(failure.exitCode == 1)
@@ -49,10 +112,14 @@ private final class TestBundleToken {}
         OutdatedPackage(name: "cask", installedVersions: ["1"], currentVersion: "2", kind: .cask)
     ]
     let client = MockBrewClient(packages: packages)
-    let model = BrewerModel(client: client)
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let model = BrewerModel(client: client, historyStore: temporary.store)
     model.refresh()
     await client.waitForCallCount(2)
     await model.waitUntilIdle()
+    await model.waitForHistoryPersistence()
+    #expect(model.history.isEmpty)
     model.upgradeAll()
     await client.waitForCallCount(5)
     await model.waitUntilIdle()
@@ -60,6 +127,9 @@ private final class TestBundleToken {}
     let commands = await client.recordedCalls().map(\.command)
     #expect(commands == ["brew update", "brew outdated --json=v2", "brew upgrade formula",
                          "brew upgrade --cask cask", "brew outdated --json=v2"])
+    #expect(model.history.count == 2)
+    #expect(Set(model.history.map(\.packageName)) == ["formula", "cask"])
+    await model.waitForHistoryPersistence()
 }
 
 @Test @MainActor func modelQueueSerializesThreeItemsAndCancelsMiddleItem() async throws {
@@ -68,7 +138,9 @@ private final class TestBundleToken {}
     let third = OutdatedPackage(name: "third", installedVersions: ["1"], currentVersion: "2", kind: .formula)
     let client = MockBrewClient()
     await client.pause("brew upgrade first")
-    let model = BrewerModel(client: client)
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let model = BrewerModel(client: client, historyStore: temporary.store)
     model.upgrade(first)
     await client.waitForCallCount(1)
     model.upgrade(second)
@@ -82,19 +154,23 @@ private final class TestBundleToken {}
     await model.waitUntilIdle()
     #expect(await client.recordedCalls().map(\.command) == ["brew upgrade first", "brew outdated --json=v2",
                                                               "brew upgrade third", "brew outdated --json=v2"])
+    await model.waitForHistoryPersistence()
 }
 
 @Test @MainActor func cancellingRunningUpgradeDoesNotRunOutdated() async throws {
     let package = OutdatedPackage(name: "blocked", installedVersions: ["1"], currentVersion: "2", kind: .formula)
     let client = MockBrewClient()
     await client.pause("brew upgrade blocked")
-    let model = BrewerModel(client: client)
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let model = BrewerModel(client: client, historyStore: temporary.store)
     model.upgrade(package)
     await client.waitForCallCount(1)
     let operation = try #require(model.running)
     model.cancel(operation.id)
     await model.waitUntilIdle()
     #expect(await client.recordedCalls().map(\.command) == ["brew upgrade blocked"])
+    await model.waitForHistoryPersistence()
 }
 
 @Test @MainActor func cancelledUpgradeAllRefreshDoesNotAffectFollowingIndividualUpgrade() async throws {
@@ -103,7 +179,9 @@ private final class TestBundleToken {}
         OutdatedPackage(name: "two", installedVersions: ["1"], currentVersion: "2", kind: .formula)
     ]
     let client = MockBrewClient(packages: packages)
-    let model = BrewerModel(client: client)
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let model = BrewerModel(client: client, historyStore: temporary.store)
     model.refresh()
     await client.waitForCallCount(2)
     await model.waitUntilIdle()
@@ -121,12 +199,15 @@ private final class TestBundleToken {}
     await client.waitForCallCount(6)
     await model.waitUntilIdle()
     #expect(await client.recordedCalls().map(\.command).suffix(2) == ["brew upgrade one", "brew outdated --json=v2"])
+    await model.waitForHistoryPersistence()
 }
 
 @Test @MainActor func failedUpgradeRetainsCommandAndFailureDetails() async {
     let client = MockBrewClient()
     await client.setUnexpectedFailure("Injected client failure")
-    let model = BrewerModel(client: client)
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let model = BrewerModel(client: client, historyStore: temporary.store)
     let package = OutdatedPackage(name: "demo", installedVersions: ["1"], currentVersion: "2", kind: .cask)
     model.upgrade(package)
     await client.waitForCallCount(1)
@@ -139,6 +220,113 @@ private final class TestBundleToken {}
     await client.waitForCallCount(3)
     await model.waitUntilIdle()
     #expect(model.failures[package.id] == nil)
+    await model.waitForHistoryPersistence()
+}
+
+@Test @MainActor func upgradesRecordSuccessFailureAndCancellationOnly() async throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let client = MockBrewClient()
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+    let good = OutdatedPackage(name: "good", installedVersions: ["1"], currentVersion: "2", kind: .formula)
+    model.upgrade(good)
+    await client.waitForCallCount(2)
+    await model.waitUntilIdle()
+    #expect(model.history.count == 1)
+    #expect(model.history[0].result == .succeeded)
+    #expect(model.history[0].output == "Completed brew upgrade good\n")
+    #expect(model.history[0].newVersion == "2")
+
+    await client.setFailure(BrewFailure(exitCode: 7, stderr: "failed", command: "brew upgrade bad"))
+    model.upgrade(OutdatedPackage(name: "bad", installedVersions: ["3"], currentVersion: "4", kind: .cask))
+    await client.waitForCallCount(3)
+    await model.waitUntilIdle()
+    #expect(model.history.count == 2)
+    #expect(model.history[0].result == .failed)
+    #expect(model.history[0].exitCode == 7)
+    #expect(model.history[0].newVersion == nil)
+    #expect(model.history[0].output == "Completed brew upgrade --cask bad\n")
+    #expect(!model.history[0].output.contains("good"))
+
+    await client.setFailure(nil)
+    await client.pause("brew upgrade stop")
+    model.upgrade(OutdatedPackage(name: "stop", installedVersions: ["1"], currentVersion: "2", kind: .formula))
+    await client.waitForCallCount(4)
+    let operation = try #require(model.running)
+    model.cancel(operation.id)
+    await model.waitUntilIdle()
+    #expect(model.history.count == 3)
+    #expect(model.history[0].result == .cancelled)
+    #expect(model.history[0].packageName == "stop")
+    #expect(model.history[0].exitCode == nil)
+    #expect(model.history[0].newVersion == nil)
+    #expect(model.history[0].output.isEmpty)
+    await model.waitForHistoryPersistence()
+}
+
+@Test @MainActor func failedHistoryCanBeOpenedAfterRetryCancellation() async throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let client = MockBrewClient(failure: BrewFailure(exitCode: 2, stderr: "broken", command: "brew upgrade same"))
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+    let package = OutdatedPackage(name: "same", installedVersions: ["1"], currentVersion: "2", kind: .formula)
+    model.upgrade(package)
+    await client.waitForCallCount(1)
+    await model.waitUntilIdle()
+    let failure = try #require(model.failures[package.id])
+
+    await client.setFailure(nil)
+    await client.pause("brew upgrade same")
+    model.upgrade(package)
+    await client.waitForCallCount(2)
+    let queued = try #require(model.running)
+    model.cancel(queued.id)
+    await model.waitUntilIdle()
+
+    #expect(model.history.first?.result == .cancelled)
+    model.openHistory(entryID: failure.historyEntryID)
+    #expect(model.selection == "History")
+    #expect(model.selectedHistoryID == failure.historyEntryID)
+    #expect(model.history.first(where: { $0.id == model.selectedHistoryID })?.result == .failed)
+    await model.waitForHistoryPersistence()
+}
+
+@Test @MainActor func deletingHistoryBeforeInitialLoadFinishesPreventsResurrection() async throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let store = temporary.store
+    let entry = UpgradeHistoryEntry(packageName: "old", kind: .formula, startedAt: .now, endedAt: .now,
+                                    result: .succeeded, exitCode: 0, command: "brew upgrade old",
+                                    oldVersion: "1", newVersion: "2", output: "ok")
+    try store.save(entry)
+    let gate = HistoryLoadGate()
+    let repository = HistoryRepository(store: store) { _ in await gate.holdAfterLoadSnapshot() }
+    let model = BrewerModel(historyStore: store, historyRepository: repository)
+    await gate.waitUntilEntered()
+    model.deleteHistory(entry)
+    await gate.release()
+    await model.waitForHistoryPersistence()
+    #expect(model.history.isEmpty)
+    #expect(store.load().isEmpty)
+}
+
+@Test @MainActor func deleteAllDuringInitialLoadPreventsResurrection() async throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let store = temporary.store
+    let entry = UpgradeHistoryEntry(packageName: "old", kind: .formula, startedAt: .now, endedAt: .now,
+                                    result: .succeeded, exitCode: 0, command: "brew upgrade old",
+                                    oldVersion: "1", newVersion: "2", output: "ok")
+    try store.save(entry)
+    let gate = HistoryLoadGate()
+    let repository = HistoryRepository(store: store) { _ in await gate.holdAfterLoadSnapshot() }
+    let model = BrewerModel(historyStore: store, historyRepository: repository)
+    await gate.waitUntilEntered()
+    model.deleteAllHistory()
+    await gate.release()
+    await model.waitForHistoryPersistence()
+    #expect(model.history.isEmpty)
+    #expect(store.load().isEmpty)
 }
 
 @Test func collectorStreamsSplitAndInvalidUTF8AndSuppressesJSONStdout() async {
@@ -249,5 +437,33 @@ private final class OutputRecorder: @unchecked Sendable {
                 lock.unlock()
             }
         }
+    }
+}
+
+private actor HistoryLoadGate {
+    private var entered = false
+    private var released = false
+    private var entryWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func holdAfterLoadSnapshot() async {
+        entered = true
+        let pending = entryWaiters
+        entryWaiters.removeAll()
+        pending.forEach { $0.resume() }
+        if released { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { entryWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let pending = releaseWaiters
+        releaseWaiters.removeAll()
+        pending.forEach { $0.resume() }
     }
 }

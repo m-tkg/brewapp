@@ -21,7 +21,12 @@ struct MenuPopover: View {
         .padding(14)
         .frame(width: 410, height: 500)
         .popover(item: $selectedFailure) { failure in
-            FailureDetailsView(failure: failure.failure)
+            FailureDetailsView(failure: failure.failure) {
+                model.openHistory(entryID: failure.historyEntryID)
+                selectedFailure = nil
+                openWindow(id: "main")
+                NSApp.activate()
+            }
                 .id(failure.id)
         }
     }
@@ -94,6 +99,12 @@ struct MenuPopover: View {
                 Button("Cancel") { model.cancel(running.id) }
             }
             .font(.caption)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                model.selection = "Activity"
+                openWindow(id: "main")
+                NSApp.activate()
+            }
         }
         ForEach(model.waiting) { item in
             HStack {
@@ -127,6 +138,7 @@ struct MenuPopover: View {
 
 private struct FailureDetailsView: View {
     let failure: BrewFailure
+    let openHistory: () -> Void
     @State private var copied = false
 
     var body: some View {
@@ -150,6 +162,7 @@ private struct FailureDetailsView: View {
                     copied = true
                 }
             }
+            Button("Open History") { openHistory() }
         }
         .padding()
         .frame(width: 390)
