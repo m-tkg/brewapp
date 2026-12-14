@@ -43,10 +43,12 @@ struct MenuPopover: View {
     @ViewBuilder private var packageList: some View {
         if model.packages.isEmpty {
             ContentUnavailableView("You're up to date", systemImage: "checkmark.circle")
+                .frame(maxHeight: .infinity)
         } else {
             ScrollView {
                 ForEach(model.packages) { package in packageRow(package) }
             }
+            .frame(maxHeight: .infinity)
         }
     }
 
@@ -106,11 +108,14 @@ struct MenuPopover: View {
                 NSApp.activate()
             }
         }
-        ForEach(model.waiting) { item in
+        // One summary line instead of a row per queued item, so a long queue can't push the
+        // package list and footer out of the fixed-height popover. Queued packages still show
+        // "Waiting / Cancel" in their own rows above.
+        if !model.waiting.isEmpty {
             HStack {
-                Text("Queued: \(item.title)").lineLimit(1).font(.caption)
+                Text("Queued: \(model.waiting.count)").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Cancel") { model.cancel(item.id) }.font(.caption)
+                Button("Cancel All", role: .destructive) { model.cancelAll() }.font(.caption)
             }
         }
     }

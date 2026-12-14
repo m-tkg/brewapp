@@ -325,6 +325,13 @@ public final class BrewerModel {
         actions[id] = nil
     }
 
+    /// Drops every queued operation and stops the running one.
+    public func cancelAll() {
+        for item in waiting { actions[item.id] = nil }
+        waiting.removeAll()
+        activeAction?.cancel()
+    }
+
     public func start() {
         guard pollingTask == nil else { return }
         refresh()

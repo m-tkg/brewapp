@@ -579,6 +579,33 @@ private final class TemporaryHistoryStore {
     #expect(failure.command == "brew upgrade --cask demo")
 }
 
+@Test @MainActor func cancelAllDropsQueueAndStopsRunningUpgrade() async throws {
+    let packages = ["a", "b", "c"].map {
+        OutdatedPackage(name: $0, installedVersions: ["1"], currentVersion: "2", kind: .formula)
+    }
+    let client = MockBrewClient(packages: packages)
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+    model.refresh()
+    await client.waitForCallCount(2)
+    await model.waitUntilIdle()
+    await client.pause("brew upgrade a")
+    model.upgradeAll()
+    await client.waitForCallCount(3)
+    #expect(model.running?.package?.name == "a")
+    #expect(model.waiting.count == 3)  // b, c and the trailing refresh
+    model.cancelAll()
+    #expect(model.waiting.isEmpty)
+    await model.waitUntilIdle()
+    await model.waitForHistoryPersistence()
+    #expect(model.running == nil)
+    #expect(model.busyPackageIDs.isEmpty)
+    #expect(await client.recordedCalls().map(\.command) == ["brew update", "brew outdated --json=v2", "brew upgrade a"])
+    #expect(model.history.map(\.packageName) == ["a"])
+    #expect(model.history.first?.result == .cancelled)
+}
+
 @Test @MainActor func upgradeAllSkipsPinnedAndRefreshesOnceAtEnd() async {
     let packages = [
         OutdatedPackage(name: "kept", installedVersions: ["1"], currentVersion: "2", pinned: true, kind: .formula),
