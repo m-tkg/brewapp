@@ -32,6 +32,7 @@ struct MainWindow: View {
                 else if model.selection == "Search" { searchView }
                 else { ContentUnavailableView("Coming in a later milestone", systemImage: "hourglass") }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding()
         }
         .confirmationDialog("Delete all history?", isPresented: $confirmDeleteAll, titleVisibility: .visible) {
@@ -51,7 +52,7 @@ struct MainWindow: View {
     }
 
     private var installedView: some View {
-        HSplitView {
+        HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 Picker("Kind", selection: $installedKind) { Text("Formulae").tag(PackageReference.Kind.formula); Text("Casks").tag(PackageReference.Kind.cask) }.pickerStyle(.segmented)
                 TextField("Filter name or description", text: $installedSearch).textFieldStyle(.roundedBorder)
@@ -64,7 +65,8 @@ struct MainWindow: View {
                         }.tag(item.id)
                     }
                 }
-            }.frame(minWidth: 280)
+            }.frame(width: 300).frame(maxHeight: .infinity, alignment: .top).padding(.trailing, 12)
+            Divider()
             if let item = filteredInstalled.first(where: { $0.id == selectedInstalledID }) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
@@ -79,9 +81,10 @@ struct MainWindow: View {
                     }
                     .padding()
                     .frame(maxWidth: .infinity, alignment: .topLeading)
-                }.frame(minWidth: 300)
-            } else { ContentUnavailableView("Select a package", systemImage: "shippingbox").frame(minWidth: 300) }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else { ContentUnavailableView("Select a package", systemImage: "shippingbox").frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var filteredInstalled: [InstalledPackage] {
@@ -92,7 +95,7 @@ struct MainWindow: View {
     }
 
     private var searchView: some View {
-        HSplitView {
+        HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 TextField("Search Homebrew packages", text: $searchText).textFieldStyle(.roundedBorder)
                     .onSubmit {
@@ -117,7 +120,8 @@ struct MainWindow: View {
                 .onChange(of: selectedSearchID) { _, value in
                     if let result = model.searchResults.first(where: { $0.id == value }) { model.selectSearchResult(result.reference) }
                 }
-            }.frame(minWidth: 260)
+            }.frame(width: 280).frame(maxHeight: .infinity, alignment: .top).padding(.trailing, 12)
+            Divider()
             VStack(alignment: .leading, spacing: 10) {
                 Text(selectedSearch?.name ?? "Select a result").font(.title3.bold())
                 Text(selectedSearch?.kind.rawValue.capitalized ?? "")
@@ -132,14 +136,15 @@ struct MainWindow: View {
                     Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                 } else if let selectedSearch { Button("Install") { model.install(selectedSearch) } }
                 Spacer()
-            }.padding().frame(minWidth: 260, alignment: .topLeading)
+            }.padding().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var selectedSearch: PackageReference? { model.searchResults.first(where: { $0.id == selectedSearchID })?.reference }
 
     private var historyView: some View {
-        HSplitView {
+        HStack(spacing: 0) {
             VStack(spacing: 8) {
                 HStack {
                     TextField("Filter packages", text: $historySearch).textFieldStyle(.roundedBorder)
@@ -166,16 +171,18 @@ struct MainWindow: View {
                     }
                 }
             }
-            .frame(minWidth: 180, idealWidth: 240)
+            .frame(width: 260).frame(maxHeight: .infinity, alignment: .top).padding(.trailing, 12)
+            Divider()
             if let entry = model.history.first(where: { $0.id == model.selectedHistoryID }) {
                 HistoryDetailView(entry: entry) { model.deleteHistory(entry) }
                     .id(entry.id)
-                    .frame(minWidth: 260)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
                 ContentUnavailableView("Select a history entry", systemImage: "clock.arrow.circlepath")
-                    .frame(minWidth: 260)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var filteredHistory: [UpgradeHistoryEntry] {
