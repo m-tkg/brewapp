@@ -178,7 +178,7 @@ public final class BrewerModel {
             if result == .succeeded {
                 self.failures[packageID] = nil
                 self.cleanupPreview = nil
-                await self.refreshOutdatedNow(); _ = await self.refreshInstalledNow()
+                await self.refreshAfterSuccessfulMutation()
             }
             self.insertHistory(UpgradeHistoryEntry(id: id, packageName: "Homebrew", kind: .formula, operation: .cleanup,
                 startedAt: started, endedAt: self.now(), result: result, exitCode: code, command: "brew cleanup",
@@ -189,9 +189,8 @@ public final class BrewerModel {
     public func upgrade(_ package: OutdatedPackage) {
         guard !package.pinned, !busyPackageIDs.contains(package.id) else { return }
         enqueue(title: "Upgrading \(package.name)", package: package) {
-            guard await self.performUpgrade(package), !Task.isCancelled else { return }
-            await self.refreshOutdatedNow()
-            await self.refreshInstalledNow()
+            guard await self.performUpgrade(package) else { return }
+            await self.refreshAfterSuccessfulMutation()
         }
     }
 
@@ -293,8 +292,7 @@ public final class BrewerModel {
             var afterVersion = result == .succeeded ? newVersion : nil
             if result == .succeeded {
                 self.failures[reference.id] = nil
-                await self.refreshOutdatedNow()
-                let refreshed = await self.refreshInstalledNow()
+                let refreshed = await self.refreshAfterSuccessfulMutation()
                 if historyOperation == .install { afterVersion = refreshed?.first(where: { $0.id == reference.id })?.version.nonEmpty }
             }
             let entry = UpgradeHistoryEntry(id: id, packageName: reference.name, kind: reference.kind == .cask ? .cask : .formula,
@@ -498,14 +496,26 @@ public final class BrewerModel {
         }
     }
 
+    /// Refreshes outdated and installed lists after brew changed something. Runs in its own
+    /// task so a cancel that arrives after brew already succeeded doesn't skip the refresh.
+    @discardableResult
+    private func refreshAfterSuccessfulMutation() async -> [InstalledPackage]? {
+        await Task { @MainActor in
+            await self.refreshOutdatedNow()
+            return await self.refreshInstalledNow()
+        }.value
+    }
+
     @discardableResult
     private func refreshInstalledNow() async -> [InstalledPackage]? {
         installedTask?.cancel()
         installedTask = nil
-        installedRequestID = UUID()
+        let requestID = UUID()
+        installedRequestID = requestID
         do {
             let result = try await client.installed { _ in }
-            installedPackages = result
+            // A newer loadInstalled() may have started while we waited; keep its result.
+            if installedRequestID == requestID { installedPackages = result }
             return result
         } catch is CancellationError { return nil }
         catch {

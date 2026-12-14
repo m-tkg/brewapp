@@ -311,7 +311,9 @@ public struct ProcessBrewClient: BrewClient {
             } onCancel: {
                 waiter.cancel()
             }
-            try Task.checkCancellation()
+            // No checkCancellation here: if brew already exited 0, the work is done and
+            // reporting it as cancelled would be wrong. ProcessWaiter throws for cancelled
+            // runs that did not succeed.
         } catch {
             await collector.finish(cancelled: true)
             throw error
@@ -351,20 +353,25 @@ final class ProcessWaiter: @unchecked Sendable {
         catch { process.terminationHandler = nil; throw error }
     }
 
+    /// A run that exits 0 counts as succeeded even if cancellation arrived meanwhile;
+    /// any other exit after a cancel request is reported as `CancellationError`.
     func wait() async throws -> Int32 {
         try await withCheckedThrowingContinuation { continuation in
             lock.lock()
-            if cancelled {
+            if let completedStatus {
+                let wasCancelled = cancelled
                 lock.unlock()
-                continuation.resume(throwing: CancellationError())
-            } else if let completedStatus {
-                lock.unlock()
-                continuation.resume(returning: completedStatus)
+                Self.resume(continuation, status: completedStatus, cancelled: wasCancelled)
             } else {
                 self.continuation = continuation
                 lock.unlock()
             }
         }
+    }
+
+    private static func resume(_ continuation: CheckedContinuation<Int32, Error>, status: Int32, cancelled: Bool) {
+        if status != 0 && cancelled { continuation.resume(throwing: CancellationError()) }
+        else { continuation.resume(returning: status) }
     }
 
     func cancel() {
@@ -401,8 +408,7 @@ final class ProcessWaiter: @unchecked Sendable {
         let wasCancelled = cancelled
         lock.unlock()
         forceKillWorkItem?.cancel()
-        if wasCancelled { continuation?.resume(throwing: CancellationError()) }
-        else { continuation?.resume(returning: status) }
+        if let continuation { Self.resume(continuation, status: status, cancelled: wasCancelled) }
     }
 }
 
@@ -480,7 +486,11 @@ final class ProcessOutputCollector: @unchecked Sendable {
             else { stdoutPending.append(bytes); emitPending(stream: .stdout) }
         case .stderr:
             stderrBytes.append(bytes)
-            if stderrBytes.count > 8_192 { stderrBytes.removeFirst(stderrBytes.count - 8_192) }
+            if stderrBytes.count > 8_192 {
+                stderrBytes.removeFirst(stderrBytes.count - 8_192)
+                // Don't start the tail in the middle of a multi-byte character.
+                while let first = stderrBytes.first, first & 0xC0 == 0x80 { stderrBytes.removeFirst() }
+            }
             stderrPending.append(bytes)
             emitPending(stream: .stderr)
         }
@@ -616,6 +626,9 @@ public actor MockBrewClient: BrewClient {
     private var infoCallWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private var gates: [String: MockOperationGate] = [:]
     private var infoGates: [String: MockOperationGate] = [:]
+    private var nextInstalledGate: MockOperationGate?
+    private var pausedInstalledGate: MockOperationGate?
+    private var installedCallWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private var searchFailures: [PackageReference.Kind: BrewFailure] = [:]
 
     public init(packages: [OutdatedPackage] = [], installedPackages: [InstalledPackage] = [],
@@ -630,7 +643,24 @@ public actor MockBrewClient: BrewClient {
 
     public func installed(output: @escaping @Sendable (String) -> Void) async throws -> [InstalledPackage] {
         installedCallCount += 1
-        return installedPackages
+        let snapshot = installedPackages
+        let ready = installedCallWaiters.filter { installedCallCount >= $0.0 }
+        installedCallWaiters.removeAll { installedCallCount >= $0.0 }
+        ready.forEach { $0.1.resume() }
+        if let gate = nextInstalledGate {
+            nextInstalledGate = nil
+            pausedInstalledGate = gate
+            try await gate.wait()
+        }
+        return snapshot
+    }
+
+    /// The next installed() call returns the list as it was when called, but only after resumeInstalled().
+    public func pauseNextInstalled() { nextInstalledGate = MockOperationGate(ignoresCancellation: true) }
+    public func resumeInstalled() async { await pausedInstalledGate?.release(); pausedInstalledGate = nil }
+    public func waitForInstalledCallCount(_ count: Int) async {
+        if installedCallCount >= count { return }
+        await withCheckedContinuation { installedCallWaiters.append((count, $0)) }
     }
 
     public func search(_ kind: PackageReference.Kind, query: String, output: @escaping @Sendable (String) -> Void) async throws -> [PackageSearchResult] {
@@ -686,6 +716,7 @@ public actor MockBrewClient: BrewClient {
     public func recordedCalls() -> [BrewOperationRecord] { calls }
 
     public func pause(_ command: String) { gates[command] = MockOperationGate() }
+    public func pauseIgnoringCancellation(_ command: String) { gates[command] = MockOperationGate(ignoresCancellation: true) }
     public func resume(_ command: String) async { await gates[command]?.release(); gates[command] = nil }
     public func setFailure(_ failure: BrewFailure?) { self.failure = failure }
     public func setUnexpectedFailure(_ message: String?) { unexpectedFailure = message }
@@ -706,8 +737,18 @@ private final class BrewTextCapture: @unchecked Sendable {
 private actor MockOperationGate {
     private var released = false
     private var waiters: [CheckedContinuation<Void, Error>] = []
+    private let ignoresCancellation: Bool
+
+    init(ignoresCancellation: Bool = false) { self.ignoresCancellation = ignoresCancellation }
 
     func wait() async throws {
+        if ignoresCancellation {
+            // Mimics a brew process that finishes successfully even though a cancel was requested.
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if released { continuation.resume() } else { waiters.append(continuation) }
+            }
+            return
+        }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 if Task.isCancelled { continuation.resume(throwing: CancellationError()) }

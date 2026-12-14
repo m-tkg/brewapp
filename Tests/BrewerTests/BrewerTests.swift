@@ -899,7 +899,7 @@ struct UTF8SplitCase: Sendable {
     await #expect(throws: CancellationError.self) { try await command.value }
 }
 
-@Test func waiterHonorsCancellationAfterProcessCompletionBeforeWait() async throws {
+@Test func waiterKeepsSuccessfulExitWhenCancelledAfterCompletion() async throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/sh")
     process.arguments = ["-c", "exit 0"]
@@ -907,7 +907,70 @@ struct UTF8SplitCase: Sendable {
     try waiter.start()
     #expect(try await waiter.wait() == 0)
     waiter.cancel()
+    #expect(try await waiter.wait() == 0)
+}
+
+@Test func waiterReportsCancellationForFailedExitAfterCancel() async throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/bin/sh")
+    process.arguments = ["-c", "exit 3"]
+    let waiter = ProcessWaiter(process: process)
+    try waiter.start()
+    #expect(try await waiter.wait() == 3)
+    waiter.cancel()
     await #expect(throws: CancellationError.self) { try await waiter.wait() }
+}
+
+@Test func stderrTailDoesNotStartMidCharacter() async {
+    let collector = ProcessOutputCollector(bufferStdout: true) { _ in }
+    // 3-byte characters whose total length is not a multiple of 3 after trimming to 8 KiB.
+    await collector.receiveForTesting(Data(String(repeating: "あ", count: 4_000).utf8), stream: .stderr)
+    let tail = collector.stderrTail
+    #expect(!tail.isEmpty)
+    #expect(!tail.contains("\u{FFFD}"))
+    #expect(tail.allSatisfy { $0 == "あ" })
+}
+
+@Test @MainActor func upgradeThatSucceedsDespiteCancelIsRecordedAsSucceededAndRefreshes() async throws {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    let package = OutdatedPackage(name: "late", installedVersions: ["1"], currentVersion: "2", kind: .formula)
+    let client = MockBrewClient()
+    await client.pauseIgnoringCancellation("brew upgrade late")
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+    model.upgrade(package)
+    await client.waitForCallCount(1)
+    let operation = try #require(model.running)
+    model.cancel(operation.id)
+    await client.resume("brew upgrade late")
+    await model.waitUntilIdle()
+    await model.waitForHistoryPersistence()
+    #expect(model.history.first?.result == .succeeded)
+    #expect(model.history.first?.newVersion == "2")
+    #expect(await client.recordedCalls().map(\.command) == ["brew upgrade late", "brew outdated --json=v2"])
+    #expect(await client.installedCallCount == 1)
+}
+
+@Test @MainActor func staleInstalledRefreshDoesNotOverwriteNewerLoad() async {
+    let temporary = TemporaryHistoryStore()
+    defer { temporary.cleanup() }
+    func installed(_ name: String) -> InstalledPackage {
+        InstalledPackage(reference: PackageReference(name: name, kind: .formula), version: "1", description: "", homepage: "",
+                         tap: "", pinned: false, outdated: false, installedOnRequest: true, dependencies: [])
+    }
+    let client = MockBrewClient(installedPackages: [installed("old")])
+    await client.pauseNextInstalled()
+    let model = BrewerModel(client: client, historyStore: temporary.store)
+    model.install(PackageReference(name: "new", kind: .formula))
+    await client.waitForInstalledCallCount(1)  // post-install refresh is now paused with the old list
+    await client.setInstalledPackages([installed("new"), installed("old")])
+    model.loadInstalled()
+    await model.waitForReadTasks()
+    #expect(model.installedPackages.map(\.reference.name) == ["new", "old"])
+    await client.resumeInstalled()
+    await model.waitUntilIdle()
+    await model.waitForHistoryPersistence()
+    #expect(model.installedPackages.map(\.reference.name) == ["new", "old"])
 }
 
 private final class OutputRecorder: @unchecked Sendable {
