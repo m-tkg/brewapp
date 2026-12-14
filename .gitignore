@@ -1,0 +1,4 @@
+*.xcuserstate
+DerivedData/
+Brewer.xcodeproj/
+.DS_Store

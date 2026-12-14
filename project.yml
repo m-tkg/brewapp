@@ -1,0 +1,38 @@
+name: Brewer
+options:
+  bundleIdPrefix: io.github.m-tkg
+  deploymentTarget:
+    macOS: "27.0"
+  createIntermediateGroups: true
+settings:
+  SWIFT_VERSION: "6.0"
+  MACOSX_DEPLOYMENT_TARGET: "27.0"
+  CODE_SIGN_STYLE: Manual
+  CODE_SIGN_IDENTITY: "-"
+  DEVELOPMENT_TEAM: ""
+targets:
+  Brewer:
+    type: application
+    platform: macOS
+    sources: [Sources/Brewer]
+    info:
+      path: Sources/Brewer/Info.plist
+      properties:
+        LSUIElement: true
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: io.github.m-tkg.Brewer
+      CODE_SIGN_STYLE: Manual
+      CODE_SIGN_IDENTITY: "-"
+      DEVELOPMENT_TEAM: ""
+  BrewerTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/BrewerTests
+      - path: Tests/Fixtures
+        buildPhase: resources
+    dependencies:
+      - target: Brewer
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: io.github.m-tkg.BrewerTests
+      GENERATE_INFOPLIST_FILE: YES
