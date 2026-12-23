@@ -21,6 +21,7 @@ targets:
         LSUIElement: true
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: io.github.m-tkg.Brewer
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
       CODE_SIGN_STYLE: Manual
       CODE_SIGN_IDENTITY: "-"
       DEVELOPMENT_TEAM: ""
