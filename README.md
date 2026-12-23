@@ -26,3 +26,7 @@ The app runs locally without App Sandbox. To install, run `scripts/install.sh`; 
 ## Settings and data
 
 The Settings page controls the update check interval, history retention, launch at login, and Homebrew cleanup. Brewer stores history as JSON files under `~/Library/Application Support/Brewer/history/`; preferences are stored in the `io.github.m-tkg.Brewer` UserDefaults domain. Cleanup preview runs `brew cleanup -n`; it does not modify packages or caches.
+
+## License
+
+[MIT](LICENSE)
