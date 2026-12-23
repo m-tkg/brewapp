@@ -2,11 +2,11 @@ name: Brewer
 options:
   bundleIdPrefix: io.github.m-tkg
   deploymentTarget:
-    macOS: "27.0"
+    macOS: "26.0"
   createIntermediateGroups: true
 settings:
   SWIFT_VERSION: "6.0"
-  MACOSX_DEPLOYMENT_TARGET: "27.0"
+  MACOSX_DEPLOYMENT_TARGET: "26.0"
   CODE_SIGN_STYLE: Manual
   CODE_SIGN_IDENTITY: "-"
   DEVELOPMENT_TEAM: ""

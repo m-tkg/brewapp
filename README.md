@@ -4,7 +4,7 @@ A personal macOS menu bar app for checking, inspecting, installing, and upgradin
 
 ## Build
 
-Requires macOS 27+, Xcode 27+, and XcodeGen.
+Requires macOS 26+, Xcode 27+, and XcodeGen.
 
 ```sh
 xcodegen generate
